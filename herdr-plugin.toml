@@ -1,0 +1,61 @@
+id = "moater"
+name = "moaterminal"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "moaterminal: diff viewer, file explorer and line comments into the agent input"
+platforms = ["macos", "linux"]
+
+# herdr does not run this for a linked plugin: run `cargo build --release --locked` yourself.
+[[build]]
+command = ["cargo", "build", "--release", "--locked"]
+
+[[panes]]
+id = "viewer"
+title = "moater"
+placement = "split"
+command = ["target/release/moater"]
+
+# Quote picker: opened by the quote action as an overlay on the agent pane.
+[[panes]]
+id = "quote"
+title = "moater-quote"
+placement = "overlay"
+command = ["target/release/moater-quote"]
+
+[[actions]]
+id = "toggle"
+title = "moater: toggle the diff pane"
+contexts = ["global"]
+command = ["herdr/pane.sh", "toggle"]
+
+[[actions]]
+id = "search"
+title = "moater: toggle the pane, opened in the Explorer with the file search"
+contexts = ["global"]
+command = ["herdr/pane.sh", "search"]
+
+[[actions]]
+id = "focus"
+title = "moater: move the focus to or from the diff pane"
+contexts = ["global"]
+command = ["herdr/pane.sh", "focus"]
+
+[[actions]]
+id = "quote"
+title = "moater-quote: quote agent output with a comment into its input"
+contexts = ["global"]
+command = ["herdr/quote.sh"]
+
+[[actions]]
+id = "files"
+title = "moater-quote: show a file from the agent output in the moater pane"
+contexts = ["global"]
+command = ["herdr/quote.sh", "files"]
+
+# One-time setup after install: herdr plugins cannot declare keys, so this adds them to
+# your config.toml. Run: herdr plugin action invoke install-keys --plugin moater
+[[actions]]
+id = "install-keys"
+title = "moater: add the ctrl+b d f t a i key bindings to your herdr config"
+contexts = ["global"]
+command = ["herdr/install-keys.sh"]
