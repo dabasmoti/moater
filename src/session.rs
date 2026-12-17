@@ -1,5 +1,5 @@
-//! The Explorer state of one repo, kept on disk so a closed and reopened pane comes back
-//! as it was: the mode, open tabs and their scroll, the shown file, open folders and the
+//! The side panel state of one repo, kept on disk so a closed and reopened pane comes back
+//! as it was: the open file tabs and their scroll, the shown tab, open folders and the
 //! tree cursor.
 
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use crate::tabs::OpenTab;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Session {
-    pub explorer: bool,
     pub tabs: Vec<OpenTab>,
+    /// The shown file; `None` is the Diff tab.
     pub shown: Option<PathBuf>,
     /// Open folders, relative to the root, parents before children.
     pub open_dirs: Vec<PathBuf>,
@@ -20,10 +20,32 @@ pub struct Session {
     pub top: usize,
 }
 
-/// The state file of `root`: one per repo, under the moater state folder.
-pub fn file_for(root: &Path) -> Option<PathBuf> {
+/// moater's state folder: `$XDG_STATE_HOME/moater`, else `~/.local/state/moater`.
+/// herdr/pane.sh writes its requests there too: keep both in step.
+pub fn state_dir() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let base = env("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|h| Path::new(&h).join(".local/state")))?;
+    Some(base.join("moater"))
+}
+
+/// The state file of `root` in `dir`: one per repo.
+pub fn file_for(dir: &Path, root: &Path) -> PathBuf {
     let name = root.to_string_lossy().replace('/', "%");
-    Some(crate::herdr::state_dir()?.join(format!("session-{name}.json")))
+    dir.join(format!("session-{name}.json"))
+}
+
+/// The file through which herdr/pane.sh asks the running moater pane `pane_id` to show the
+/// tree with the search box: a fixed folder, because macOS hides one process's environment
+/// from another.
+pub fn search_request_file(dir: &Path, pane_id: &str) -> PathBuf {
+    dir.join(format!("search-{}", pane_id.replace(':', "_")))
+}
+
+/// True when a search request was waiting; it is removed, so it is taken once.
+pub fn take_request(file: &Path) -> bool {
+    std::fs::remove_file(file).is_ok()
 }
 
 pub fn to_json(s: &Session) -> String {
@@ -33,7 +55,6 @@ pub fn to_json(s: &Session) -> String {
         .map(|t| json!({"path": t.path, "scroll": t.scroll, "hscroll": t.hscroll}))
         .collect();
     json!({
-        "explorer": s.explorer,
         "tabs": tabs,
         "shown": s.shown,
         "open_dirs": s.open_dirs,
@@ -50,8 +71,8 @@ pub fn from_json(text: &str) -> Option<Session> {
     let num = |v: &Value| v.as_u64().map_or(0, |n| n as usize);
     let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
     Some(Session {
-        explorer: v["explorer"].as_bool()?,
-        tabs: list("tabs")
+        tabs: v["tabs"]
+            .as_array()?
             .iter()
             .filter_map(|t| {
                 Some(OpenTab {
@@ -68,18 +89,16 @@ pub fn from_json(text: &str) -> Option<Session> {
     })
 }
 
-pub fn load(root: &Path) -> Option<Session> {
-    from_json(&std::fs::read_to_string(file_for(root)?).ok()?)
+pub fn load(dir: &Path, root: &Path) -> Option<Session> {
+    from_json(&std::fs::read_to_string(file_for(dir, root)).ok()?)
 }
 
 /// Write `text` as the state of `root`, whole or not at all.
-pub fn save(root: &Path, text: &str) {
-    let Some(file) = file_for(root) else { return };
+pub fn save(dir: &Path, root: &Path, text: &str) {
+    let file = file_for(dir, root);
     let tmp = file.with_extension("tmp");
     // A failed save only loses the restore; the pane works on.
-    let _ = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    let _ = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, text))
         .and_then(|()| std::fs::rename(&tmp, &file));
 }
@@ -88,10 +107,8 @@ pub fn save(root: &Path, text: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn json_round_trip_and_bad_input() {
-        let s = Session {
-            explorer: true,
+    fn sample() -> Session {
+        Session {
             tabs: vec![OpenTab {
                 path: PathBuf::from("/r/a.rs"),
                 scroll: 40,
@@ -101,10 +118,39 @@ mod tests {
             open_dirs: vec![PathBuf::from("src"), PathBuf::from("src/ui")],
             sel: Some(PathBuf::from("src/ui/x.rs")),
             top: 12,
-        };
+        }
+    }
+
+    #[test]
+    fn json_round_trip_and_bad_input() {
+        let s = sample();
         assert_eq!(from_json(&to_json(&s)), Some(s));
         assert_eq!(from_json("not json"), None);
         assert_eq!(from_json("{}"), None);
-        assert_eq!(from_json(r#"{"explorer": false}"#), Some(Session::default()));
+        assert_eq!(from_json(r#"{"tabs": []}"#), Some(Session::default()));
+        // A file of the older Explorer, which also saved a mode, still loads.
+        assert_eq!(
+            from_json(r#"{"explorer": true, "tabs": [], "top": 3}"#).map(|s| s.top),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn save_then_load_per_root_and_a_request_is_taken_once() {
+        let dir =
+            std::env::temp_dir().join(format!("moater-session-save-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Path::new("/r");
+        assert_eq!(load(&dir, root), None);
+        save(&dir, root, &to_json(&sample()));
+        assert_eq!(load(&dir, root), Some(sample()));
+        assert_eq!(load(&dir, Path::new("/other")), None);
+
+        let req = search_request_file(&dir, "w1:p2");
+        assert!(!take_request(&req));
+        std::fs::write(&req, "").unwrap();
+        assert!(take_request(&req));
+        assert!(!take_request(&req));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

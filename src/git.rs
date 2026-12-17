@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The hash of git's empty tree: the diff base for a repo with no commits yet.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -17,6 +18,8 @@ const MAX_COUNT_BYTES: u64 = 4 * 1024 * 1024;
 /// Context for the full-file view: large enough to show every line of any source file.
 const FULL_CONTEXT: &str = "-U1000000";
 const DEFAULT_CONTEXT: &str = "-U3";
+/// Branches a worktree is compared with, first match wins, when `origin/HEAD` is not set.
+const BASE_BRANCHES: [&str; 4] = ["origin/main", "origin/master", "main", "master"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
@@ -44,8 +47,16 @@ impl FileChange {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// git processes this thread started: tests count the work of a refresh with it.
+    pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Run git in `dir`. Exit code 0 and the codes in `extra_ok` count as success.
 fn git(dir: &Path, args: &[&str], extra_ok: &[i32]) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    RUNS.with(|r| r.set(r.get() + 1));
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -89,6 +100,157 @@ pub fn branch(root: &Path) -> String {
         .unwrap_or_else(|| "(no commits)".into())
 }
 
+/// The main checkout of the repo at `root`: `root` itself, or for a linked worktree the
+/// checkout that owns it. For the worktrees of a bare repo (`repo.git`) it is the bare repo,
+/// so all of them have the same main.
+pub fn main_root(root: &Path) -> PathBuf {
+    let Some(common) = git_line(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map(PathBuf::from)
+    else {
+        return root.to_path_buf();
+    };
+    if common.file_name().is_some_and(|n| n == ".git") {
+        return common.parent().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+    }
+    if is_bare(&common) { common } else { root.to_path_buf() }
+}
+
+/// Whether `dir` is a bare repo: one with no working tree.
+pub fn is_bare(dir: &Path) -> bool {
+    git_line(dir, &["rev-parse", "--is-bare-repository"]).as_deref() == Some("true")
+}
+
+/// The git dir all checkouts of the repo at `dir` share (`.git` of the main checkout).
+pub fn common_dir(dir: &Path) -> Option<PathBuf> {
+    git_line(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map(PathBuf::from)
+}
+
+/// Seconds a fetch before a new worktree may take.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a running fetch is checked.
+const FETCH_POLL: Duration = Duration::from_millis(50);
+/// Seconds ssh may take to connect.
+const SSH_CONNECT_TIMEOUT_SECS: u32 = 10;
+
+/// The ssh command for a fetch moater runs: the user's own (`GIT_SSH_COMMAND` or
+/// `core.sshCommand`, else `ssh`) in batch mode. ssh reads a passphrase or a host-key
+/// question from the terminal, which is moater's screen, and nobody would answer it.
+pub fn ssh_command(user: Option<&str>) -> String {
+    let base = user.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("ssh");
+    format!("{base} -o BatchMode=yes -o ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}")
+}
+
+/// `git fetch --quiet <args>` in `dir`, with no prompt and at most `FETCH_TIMEOUT`.
+pub fn fetch(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let user = std::env::var("GIT_SSH_COMMAND").ok().or_else(|| git_line(dir, &["config", "core.sshCommand"]));
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["fetch", "--quiet"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", ssh_command(user.as_deref()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    run_with_timeout(cmd, FETCH_TIMEOUT)
+}
+
+/// Run `cmd` and kill it when it takes longer than `limit`.
+pub fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(format!("git fetch failed ({status})")),
+            None if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("git fetch timed out after {}s", limit.as_secs()));
+            }
+            None => std::thread::sleep(FETCH_POLL),
+        }
+    }
+}
+
+/// One checkout of a repo, from `git worktree list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// The branch name, or `detached@<short sha>` like `branch()`.
+    pub branch: String,
+}
+
+/// Every checkout of the repo at `root` that still exists on disk, the main one first.
+pub fn worktrees(root: &Path) -> Vec<Worktree> {
+    let Ok(raw) = git(root, &["worktree", "list", "--porcelain", "-z"], &[]) else {
+        return Vec::new();
+    };
+    parse_worktrees(&raw).into_iter().filter(|w| w.path.is_dir()).collect()
+}
+
+/// Length of a short commit id, as `git rev-parse --short` gives it by default.
+const SHORT_SHA: usize = 10;
+
+/// Parse `git worktree list --porcelain -z`, the main checkout first. Prunable entries
+/// (their folder is gone) and bare repos are left out.
+pub fn parse_worktrees(raw: &[u8]) -> Vec<Worktree> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    // Records are fields separated by NUL, records by an empty field.
+    for record in text.split("\0\0") {
+        let (mut path, mut branch, mut head) = (None, None, String::new());
+        let mut skip = false;
+        for field in record.split('\0') {
+            if let Some(p) = field.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if let Some(b) = field.strip_prefix("branch ") {
+                branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if let Some(h) = field.strip_prefix("HEAD ") {
+                head = h.chars().take(SHORT_SHA).collect();
+            }
+            skip |= field.starts_with("prunable") || field == "bare";
+        }
+        if let Some(path) = path.filter(|_| !skip) {
+            let branch = branch.unwrap_or_else(|| format!("detached@{head}"));
+            out.push(Worktree { path, branch });
+        }
+    }
+    out
+}
+
+/// The commit a worktree branch left its main branch at, and the main branch's name: the
+/// merge base of HEAD with `origin/HEAD`, else the first of `BASE_BRANCHES` that exists.
+pub fn branch_base(root: &Path) -> Option<(String, String)> {
+    let name = main_branch(root)?;
+    Some((merge_base(root, &name)?, name))
+}
+
+/// The merge base of HEAD with the branch `main`.
+pub fn merge_base(root: &Path, main: &str) -> Option<String> {
+    git_line(root, &["merge-base", "HEAD", main])
+}
+
+/// The commits of HEAD and of the branch `main`, from one process. A merge base stays the
+/// same while both do, so this is all a refresh asks when neither moved.
+pub fn heads(root: &Path, main: &str) -> Option<String> {
+    git_line(root, &["rev-parse", "HEAD", &format!("{main}^{{commit}}")])
+}
+
+/// The branch new work starts from: `origin/HEAD`, else the first of `BASE_BRANCHES` that
+/// exists.
+pub fn main_branch(root: &Path) -> Option<String> {
+    let head = git_line(root, &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
+    head.into_iter().chain(BASE_BRANCHES.iter().map(|b| b.to_string())).find(|b| {
+        git(root, &["rev-parse", "--verify", "-q", &format!("{b}^{{commit}}")], &[]).is_ok()
+    })
+}
+
+/// Run a git command that changes the repo (worktree add or remove), from the user's key.
+pub fn run(dir: &Path, args: &[&str]) -> Result<(), String> {
+    git(dir, args, &[]).map(drop)
+}
+
 fn diff_base(root: &Path) -> &'static str {
     if git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[]).is_ok() {
         "HEAD"
@@ -97,19 +259,26 @@ fn diff_base(root: &Path) -> &'static str {
     }
 }
 
-/// Every uncommitted change (staged, unstaged and untracked), with line counts against HEAD.
-pub fn changes(root: &Path) -> Result<Vec<FileChange>, String> {
+/// Every change against `base` (a commit), or with no base every uncommitted change
+/// (staged, unstaged and untracked) against HEAD. With a base the list holds the files the
+/// commits since `base` changed plus the uncommitted and untracked ones.
+pub fn changes(root: &Path, base: Option<&str>) -> Result<Vec<FileChange>, String> {
     let status = git(
         root,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         &[],
     )?;
     let mut files = parse_status(&status);
+    if let Some(base) = base {
+        let tracked = git(root, &["diff", base, "--name-status", "-z", "-M", "--no-ext-diff"], &[])?;
+        files.retain(FileChange::is_untracked);
+        files.extend(parse_name_status(&tracked));
+    }
     let numstat = git(
         root,
         &[
             "diff",
-            diff_base(root),
+            base.unwrap_or_else(|| diff_base(root)),
             "--numstat",
             "-z",
             "-M",
@@ -132,8 +301,9 @@ pub fn changes(root: &Path) -> Result<Vec<FileChange>, String> {
     Ok(files)
 }
 
-/// Unified diff of one file against HEAD. `full` shows every line of the file, not only hunks.
-pub fn diff(root: &Path, file: &FileChange, full: bool) -> Result<String, String> {
+/// Unified diff of one file against `base`, or HEAD with no base. `full` shows every line of
+/// the file, not only hunks.
+pub fn diff(root: &Path, file: &FileChange, full: bool, base: Option<&str>) -> Result<String, String> {
     let context = if full { FULL_CONTEXT } else { DEFAULT_CONTEXT };
     let out = if file.is_untracked() {
         git(
@@ -152,7 +322,7 @@ pub fn diff(root: &Path, file: &FileChange, full: bool) -> Result<String, String
     } else {
         let mut args = vec![
             "diff",
-            diff_base(root),
+            base.unwrap_or_else(|| diff_base(root)),
             "--no-ext-diff",
             "-M",
             context,
@@ -192,6 +362,35 @@ pub fn parse_status(raw: &[u8]) -> Vec<FileChange> {
         }
         out.push(FileChange {
             status,
+            path,
+            orig_path,
+            added: None,
+            removed: None,
+        });
+    }
+    out
+}
+
+/// Parse `git diff --name-status -z -M`: a status letter (with a score for a rename or copy)
+/// and the path, or the old and the new path for a rename or copy.
+pub fn parse_name_status(raw: &[u8]) -> Vec<FileChange> {
+    let mut out = Vec::new();
+    let mut tokens = raw.split(|b| *b == 0).filter(|t| !t.is_empty());
+    while let Some(code) = tokens.next() {
+        let Some(&letter) = code.first() else { continue };
+        let Some(first) = tokens.next() else { break };
+        let first = String::from_utf8_lossy(first).into_owned();
+        let (path, orig_path) = if matches!(letter, b'R' | b'C') {
+            match tokens.next() {
+                Some(new) => (String::from_utf8_lossy(new).into_owned(), Some(first)),
+                None => break,
+            }
+        } else {
+            (first, None)
+        };
+        out.push(FileChange {
+            // Shown like a staged change: the letter in the index column.
+            status: format!("{} ", letter as char),
             path,
             orig_path,
             added: None,
@@ -242,9 +441,8 @@ fn count_lines(path: &Path) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn status_parses_rename_untracked_and_nested_repo() {
@@ -259,7 +457,7 @@ mod tests {
 
     #[test]
     fn numstat_parses_binary_and_rename() {
-        let raw = b"3\t1\tsrc/a.rs\0-\t-\timg.png\0010\t2\t\0old.rs\0new.rs\0";
+        let raw = b"3\t1\tsrc/a.rs\0-\t-\timg.png\x0010\t2\t\0old.rs\0new.rs\0";
         let counts = parse_numstat(raw);
         assert_eq!(counts["src/a.rs"], (Some(3), Some(1)));
         assert_eq!(counts["img.png"], (None, None));
@@ -267,7 +465,51 @@ mod tests {
         assert!(!counts.contains_key("old.rs"));
     }
 
-    fn sh(dir: &Path, args: &[&str]) {
+    #[test]
+    fn name_status_and_worktree_list_parse() {
+        let files = parse_name_status(b"M\0src/a.rs\0R087\0old.rs\0new.rs\0D\0gone.txt\0");
+        let got: Vec<_> = files.iter().map(|f| (f.letter(), f.path.as_str(), f.orig_path.as_deref())).collect();
+        assert_eq!(got, [('M', "src/a.rs", None), ('R', "new.rs", Some("old.rs")), ('D', "gone.txt", None)]);
+        let raw = b"worktree /r\0HEAD abc\0branch refs/heads/main\0\0worktree /r/.claude/worktrees/w\0HEAD def\0branch refs/heads/w\0\0worktree /gone\0HEAD 123\0detached\0prunable gitdir file points to non-existent location\0\0";
+        let wt = |p: &str, b: &str| Worktree { path: PathBuf::from(p), branch: b.into() };
+        assert_eq!(parse_worktrees(raw), [wt("/r", "main"), wt("/r/.claude/worktrees/w", "w")]);
+        let detached = b"worktree /d\0HEAD 0123456789abcdef\0detached\0\0";
+        assert_eq!(parse_worktrees(detached), [wt("/d", "detached@0123456789")]);
+    }
+
+    #[test]
+    fn a_worktree_shows_its_commits_and_edits_against_main() {
+        let repo = temp_repo("worktree-against-main");
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        fs::write(repo.join("b.txt"), "keep\n").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        let wt = repo.join(".claude/worktrees/w");
+        sh(&repo, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
+        fs::write(wt.join("a.txt"), "one\ntwo\n").unwrap();
+        sh(&wt, &["commit", "-q", "-am", "work"]);
+        fs::write(wt.join("b.txt"), "kept\n").unwrap();
+        fs::write(wt.join("new.txt"), "x\n").unwrap();
+
+        let real = |p: &Path| fs::canonicalize(p).unwrap();
+        assert_eq!(real(&main_root(&wt)), real(&repo));
+        assert_eq!(real(&main_root(&repo)), real(&repo));
+        let listed: Vec<_> = worktrees(&repo).iter().map(|w| (real(&w.path), w.branch.clone())).collect();
+        assert_eq!(listed, [(real(&repo), "main".into()), (real(&wt), "w".into())]);
+        let (base, name) = branch_base(&wt).unwrap();
+        assert_eq!(name, "main");
+        let files = changes(&wt, Some(&base)).unwrap();
+        let got: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.letter(), f.added)).collect();
+        // The committed a.txt shows too, not only the uncommitted b.txt and new.txt.
+        assert_eq!(got, [("a.txt", 'M', Some(1)), ("b.txt", 'M', Some(1)), ("new.txt", '?', Some(1))]);
+        let d = diff(&wt, &files[0], false, Some(&base)).unwrap();
+        assert!(d.contains("+two"), "{d}");
+        // Without a base only the uncommitted changes show.
+        assert_eq!(changes(&wt, None).unwrap().len(), 2);
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    pub(crate) fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -287,25 +529,47 @@ mod tests {
         assert!(ok, "git {args:?}");
     }
 
-    fn temp_repo() -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("moater-test-{}-{nanos}", std::process::id()));
+    /// A new repo in a folder of its own for the test `name`. The name and the pid keep it
+    /// apart from parallel tests and test runs; a clock is too coarse (macOS gives microseconds).
+    pub(crate) fn temp_repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("moater-test-{name}-{}", std::process::id()));
+        // A folder left by a crashed run with the same pid.
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        sh(&dir, &["init", "-q"]);
+        sh(&dir, &["init", "-q", "-b", "main"]);
         dir
+    }
+
+    /// Parallel tests each get their own repo: a shared folder made `git init` fail once.
+    #[test]
+    fn repos_made_at_the_same_moment_are_apart() {
+        const THREADS: usize = 8;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let made: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    temp_repo(&format!("parallel-{i}"))
+                })
+            })
+            .collect();
+        let mut dirs: Vec<PathBuf> = made.into_iter().map(|t| t.join().unwrap()).collect();
+        dirs.sort();
+        dirs.dedup();
+        assert_eq!(dirs.len(), THREADS);
+        for d in dirs {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]
     fn changes_and_diff_on_a_real_repo() {
-        let dir = temp_repo();
+        let dir = temp_repo("changes-and-diff");
         // No commits yet: the base is the empty tree.
         fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         sh(&dir, &["add", "a.txt"]);
-        let files = changes(&dir).unwrap();
+        let files = changes(&dir, None).unwrap();
         assert_eq!((files[0].added, files[0].removed), (Some(3), Some(0)));
         // An unborn branch still has a name.
         assert!(!branch(&dir).is_empty());
@@ -313,17 +577,17 @@ mod tests {
         sh(&dir, &["commit", "-q", "-m", "init"]);
         fs::write(dir.join("a.txt"), "one\nTWO\nthree\n").unwrap();
         fs::write(dir.join("new.md"), "x\ny").unwrap();
-        let files = changes(&dir).unwrap();
+        let files = changes(&dir, None).unwrap();
         let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "new.md"]);
         assert_eq!((files[0].added, files[0].removed), (Some(1), Some(1)));
         assert_eq!((files[1].added, files[1].removed), (Some(2), Some(0)));
 
-        let modified = diff(&dir, &files[0], false).unwrap();
+        let modified = diff(&dir, &files[0], false, None).unwrap();
         assert!(modified.contains("-two\n+TWO"), "{modified}");
-        let untracked = diff(&dir, &files[1], false).unwrap();
+        let untracked = diff(&dir, &files[1], false, None).unwrap();
         assert!(untracked.contains("+x\n+y"), "{untracked}");
-        let full = diff(&dir, &files[0], true).unwrap();
+        let full = diff(&dir, &files[0], true, None).unwrap();
         assert!(
             full.contains(" one\n") && full.contains(" three\n"),
             "{full}"

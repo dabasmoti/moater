@@ -2,60 +2,89 @@ id = "moater"
 name = "moaterminal"
 version = "0.1.0"
 min_herdr_version = "0.9.0"
-description = "moaterminal: diff viewer, file explorer and line comments into the agent input"
+description = "moaterminal: side panel with diff, file tabs and search, quote popups, worktrees and Claude accounts"
 platforms = ["macos", "linux"]
 
 # herdr does not run this for a linked plugin: run `cargo build --release --locked` yourself.
 [[build]]
 command = ["cargo", "build", "--release", "--locked"]
 
+# Side panel: the diff, open file tabs and the file tree with its search.
 [[panes]]
 id = "viewer"
 title = "moater"
 placement = "split"
 command = ["target/release/moater"]
 
-# Quote picker: opened by the quote action as an overlay on the agent pane.
+# Repos popup: the same binary with MOATER_VIEW=repos, opened as an overlay by the repos action.
+[[panes]]
+id = "repos"
+title = "moater-repos"
+placement = "overlay"
+command = ["target/release/moater"]
+
+# Quote and file popups: opened by the quote and files actions as an overlay on the
+# focused pane.
 [[panes]]
 id = "quote"
 title = "moater-quote"
 placement = "overlay"
 command = ["target/release/moater-quote"]
 
+# Claude account picker with the usage of each account: opened as an overlay by the
+# claude and usage actions, and by moater's s, + and o keys.
+[[panes]]
+id = "accounts"
+title = "moater-accounts"
+placement = "overlay"
+command = ["target/release/moater-accounts"]
+
 [[actions]]
 id = "toggle"
-title = "moater: toggle the diff pane"
+title = "moater: open or close the side panel (diff, file tabs, tree)"
 contexts = ["global"]
 command = ["herdr/pane.sh", "toggle"]
 
 [[actions]]
 id = "search"
-title = "moater: toggle the pane, opened in the Explorer with the file search"
+title = "moater: search the repo's files or text in the side panel"
 contexts = ["global"]
 command = ["herdr/pane.sh", "search"]
 
 [[actions]]
-id = "focus"
-title = "moater: move the focus to or from the diff pane"
+id = "repos"
+title = "moater: repos, worktrees and agents in a popup"
 contexts = ["global"]
-command = ["herdr/pane.sh", "focus"]
+command = ["herdr/repos.sh"]
 
 [[actions]]
 id = "quote"
-title = "moater-quote: quote agent output with a comment into its input"
+title = "moater-quote: select text in the agent output and put it, with a comment, into the agent input"
 contexts = ["global"]
 command = ["herdr/quote.sh"]
 
 [[actions]]
 id = "files"
-title = "moater-quote: show a file from the agent output in the moater pane"
+title = "moater-quote: show a file from the agent output in a popup"
 contexts = ["global"]
 command = ["herdr/quote.sh", "files"]
+
+[[actions]]
+id = "claude"
+title = "moater: start claude in a new tab, with the account you pick (shows usage)"
+contexts = ["global"]
+command = ["herdr/accounts.sh", "start"]
+
+[[actions]]
+id = "usage"
+title = "moater: show the plan usage of every Claude account"
+contexts = ["global"]
+command = ["herdr/accounts.sh", "view"]
 
 # One-time setup after install: herdr plugins cannot declare keys, so this adds them to
 # your config.toml. Run: herdr plugin action invoke install-keys --plugin moater
 [[actions]]
 id = "install-keys"
-title = "moater: add the ctrl+b d f t a i key bindings to your herdr config"
+title = "moater: add or update the ctrl+b d f t a i m u key bindings in your herdr config"
 contexts = ["global"]
 command = ["herdr/install-keys.sh"]

@@ -1,10 +1,10 @@
 [package]
 name = "moater"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "herdr side pane: diff viewer, file explorer and line comments into the agent input"
+description = "moaterminal: diff split, file and quote popups, worktrees and Claude accounts for herdr"
 
 # Keep this list short: every crate here is code you trust. `cargo tree` shows the full set.
 [dependencies]

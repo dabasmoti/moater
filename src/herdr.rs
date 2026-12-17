@@ -22,6 +22,8 @@ pub struct Pane {
     pub agent: Option<String>,
     pub status: String,
     pub title: String,
+    /// The Claude Code session id, when the agent is Claude: its log says where it works.
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +50,7 @@ impl Herdr {
         }
     }
 
-    fn call(&self, args: &[&str]) -> Result<Value, String> {
+    pub fn call(&self, args: &[&str]) -> Result<Value, String> {
         let out = Command::new(&self.bin)
             .args(args)
             .stdin(Stdio::null())
@@ -60,6 +62,10 @@ impl Herdr {
                 args.join(" "),
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
+        }
+        // Some commands (`pane run`) print nothing when they work.
+        if out.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
         }
         let msg: Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| format!("herdr {}: bad JSON: {e}", args.join(" ")))?;
@@ -119,36 +125,28 @@ impl Herdr {
         Ok(())
     }
 
+    /// Maximize this pane over its tab (herdr zoom), or put it back in its split.
+    pub fn toggle_zoom(&self) -> Result<(), String> {
+        let me = self.self_pane.as_deref().ok_or("not running inside a herdr pane")?;
+        self.call(&["pane", "zoom", "--pane", me, "--toggle"]).map(drop)
+    }
+
+    /// True when this pane is maximized over its tab. An error reads as not maximized,
+    /// so a comment then goes the usual way, with the focus to the agent.
+    pub fn zoomed(&self) -> bool {
+        let Some(me) = self.self_pane.as_deref() else {
+            return false;
+        };
+        self.call(&["pane", "layout", "--pane", me])
+            .ok()
+            .and_then(|v| v.pointer("/layout/zoomed")?.as_bool())
+            .unwrap_or(false)
+    }
+
     /// Move the herdr focus (workspace, tab and pane) to the agent in pane `pane_id`.
     pub fn focus_agent(&self, pane_id: &str) -> Result<(), String> {
         self.call(&["agent", "focus", pane_id]).map(drop)
     }
-}
-
-/// The file through which moater-quote's file picker asks the moater pane `pane_id` to
-/// show a file: line 1 the absolute path, line 2 an optional line number. moater-quote
-/// writes the same path (`open_request_path` in src/bin/moater-quote/main.rs): keep both in
-/// step. A fixed folder, because macOS hides one process's environment from another.
-pub fn open_request_path(pane_id: &str) -> Option<std::path::PathBuf> {
-    Some(state_dir()?.join(format!("open-{}", pane_id.replace(':', "_"))))
-}
-
-/// moater's state folder: `$XDG_STATE_HOME/moater`, else `~/.local/state/moater`.
-pub fn state_dir() -> Option<std::path::PathBuf> {
-    let base = env("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| env("HOME").map(|h| Path::new(&h).join(".local/state")))?;
-    Some(base.join("moater"))
-}
-
-/// Read and remove a pending open request: the path and the optional line.
-pub fn take_open_request(file: &Path) -> Option<(std::path::PathBuf, Option<u32>)> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let _ = std::fs::remove_file(file);
-    let mut lines = text.lines();
-    let path = std::path::PathBuf::from(lines.next()?.trim());
-    let line = lines.next().and_then(|l| l.trim().parse().ok());
-    path.is_absolute().then_some((path, line))
 }
 
 pub fn parse_panes(result: &Value) -> Vec<Pane> {
@@ -170,6 +168,11 @@ pub fn parse_panes(result: &Value) -> Vec<Pane> {
                 agent: Some(text(p, "agent")).filter(|a| !a.is_empty()),
                 status: text(p, "agent_status"),
                 title: text(p, "terminal_title_stripped"),
+                session: p
+                    .get("agent_session")
+                    .filter(|s| s.get("agent").and_then(Value::as_str) == Some("claude"))
+                    .and_then(|s| s.get("value")?.as_str())
+                    .map(str::to_string),
             })
         })
         .collect()
@@ -218,10 +221,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_command_with_no_output_succeeds() {
+        // `herdr pane run` prints nothing when it works.
+        let quiet = Herdr { bin: "true".into(), self_pane: None, tab: None, workspace: None };
+        assert_eq!(quiet.call(&[]), Ok(Value::Null));
+    }
+
+    #[test]
     fn panes_take_foreground_dir_and_agent() {
         let result = json!({"panes": [
             {"pane_id": "w6:p2", "workspace_id": "w6", "cwd": "/a", "foreground_cwd": "/b",
-             "agent": "claude", "agent_status": "idle", "terminal_title_stripped": "t"},
+             "agent": "claude", "agent_status": "idle", "terminal_title_stripped": "t",
+             "agent_session": {"agent": "claude", "kind": "id", "value": "s-1"}},
             {"pane_id": "w6:p1", "workspace_id": "w6", "cwd": "/c", "foreground_cwd": "",
              "agent_status": "unknown"},
             {"pane_id": "w6:p3", "workspace_id": "w6"}
@@ -236,6 +247,8 @@ mod tests {
             (panes[1].dir.as_str(), panes[1].agent.as_deref()),
             ("/c", None)
         );
+        assert_eq!(panes[0].session.as_deref(), Some("s-1"));
+        assert_eq!(panes[1].session, None);
     }
 
     #[test]

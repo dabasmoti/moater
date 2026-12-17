@@ -5,8 +5,8 @@ use unicode_width::UnicodeWidthChar;
 
 /// Bracketed-paste markers. Inside them the receiving app takes newlines as text, so the
 /// message lands in the agent's input box and is not submitted line by line.
-const PASTE_START: &str = "\x1b[200~";
-const PASTE_END: &str = "\x1b[201~";
+pub const PASTE_START: &str = "\x1b[200~";
+pub const PASTE_END: &str = "\x1b[201~";
 
 /// Text that is safe to type into another pane: newlines kept, tabs expanded, every other
 /// control character (ESC above all) removed. Without this, quoted text that holds
@@ -98,7 +98,7 @@ pub fn char_at_col(line: &str, x: usize) -> usize {
 }
 
 /// Remove the indent that all non-blank lines share; keep blank lines.
-fn dedent_keep(lines: &[String]) -> Vec<String> {
+pub fn dedent_keep(lines: &[String]) -> Vec<String> {
     let indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
@@ -178,9 +178,11 @@ pub fn line_inputs(header: Option<&str>, quote: &[String], comment: &str) -> Vec
 /// `message` made safe and wrapped as one paste. It starts with a newline: the agent's input
 /// can already hold text, and a `> ` quote is only a quote at the start of a line. On an
 /// empty input the extra line is leading whitespace, which the agent trims on submit.
-pub fn paste(header: Option<&str>, quote: &[String], comment: &str) -> String {
+/// `separate` adds a second newline, a blank line after a comment already in the input.
+pub fn paste(header: Option<&str>, quote: &[String], comment: &str, separate: bool) -> String {
+    let gap = if separate { "\n\n" } else { "\n" };
     format!(
-        "{PASTE_START}\n{}{PASTE_END}",
+        "{PASTE_START}{gap}{}{PASTE_END}",
         sanitize(&message(header, quote, comment))
     )
 }
@@ -251,7 +253,7 @@ mod tests {
     #[test]
     fn paste_cannot_be_ended_by_the_quoted_text() {
         let q = v(&["evil \x1b[201~\r rm -rf"]);
-        let p = paste(None, &q, "ok\x07");
+        let p = paste(None, &q, "ok\x07", false);
         assert!(p.starts_with(PASTE_START) && p.ends_with(PASTE_END));
         let inner = &p[PASTE_START.len()..p.len() - PASTE_END.len()];
         assert!(!inner.contains('\x1b') && !inner.contains('\r') && !inner.contains('\x07'));
