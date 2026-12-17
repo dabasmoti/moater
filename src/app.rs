@@ -22,6 +22,9 @@ use crate::worker::{Location, Repo, Snapshot};
 use crate::worktree::{self, Picker};
 use crate::{send, ui};
 
+/// The footer note when no agent pane can take a comment.
+const NO_AGENT_NOTE: &str = "no agent pane on the left of moater or in this repo";
+
 /// Largest file a file tab loads.
 const MAX_VIEW_BYTES: u64 = 4 * 1024 * 1024;
 /// Columns one horizontal scroll step moves the diff.
@@ -1787,12 +1790,13 @@ impl App {
             return;
         };
         let Some((target, agent)) = self.comment_target() else {
-            self.message = Some((
-                "no agent pane on the left of moater or in this repo".into(),
-                true,
-            ));
+            self.message = Some((NO_AGENT_NOTE.into(), true));
             return;
         };
+        // An agent pane exists now, so an earlier "no agent pane" note is out of date.
+        if self.message.as_ref().is_some_and(|(m, _)| m == NO_AGENT_NOTE) {
+            self.message = None;
+        }
         self.focus = Focus::Diff;
         self.comment = Some(CommentBox {
             editor: Editor::default(),
@@ -2511,6 +2515,16 @@ mod tests {
             app.comment.as_ref().map(|c| c.header.as_str()),
             Some("a.rs:1")
         );
+    }
+
+    #[test]
+    fn a_comment_box_that_opens_clears_the_no_agent_note() {
+        let mut app = comment_app();
+        app.message = Some((NO_AGENT_NOTE.into(), true));
+        app.on_key(key('v'));
+        app.on_key(key('c'));
+        assert!(app.comment.is_some());
+        assert_eq!(app.message, None);
     }
 
     #[test]
