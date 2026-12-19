@@ -29,7 +29,7 @@ Claude account usage is macOS only).
 1. Install the plugin. herdr shows the source and the build command, then builds it with
    `cargo build --release --locked`:
 
-       herdr plugin install dabasmoti/moater --ref v0.2.0
+       herdr plugin install dabasmoti/moater --ref v0.2.1
 
 2. Add the key bindings to `~/.config/herdr/config.toml`. A backup goes to
    `config.toml.bak`; keys you already use for something else are skipped and reported.
