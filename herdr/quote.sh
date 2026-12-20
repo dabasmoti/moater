@@ -41,7 +41,19 @@ if [ "$mode" = quote ]; then
   (set -C; printf '%s' "$context" | jq -r '.selected_text // empty' > "$selection")
 fi
 
-exec "$herdr" plugin pane open --plugin "$HERDR_PLUGIN_ID" --entrypoint quote \
+opened=$("$herdr" plugin pane open --plugin "$HERDR_PLUGIN_ID" --entrypoint quote \
   --placement overlay --focus \
   --env "MOATER_QUOTE_TARGET=$target" --env "MOATER_QUOTE_SELECTION=$selection" \
-  --env "MOATER_QUOTE_MODE=$mode" --env "MOATER_QUOTE_STATE=$state"
+  --env "MOATER_QUOTE_MODE=$mode" --env "MOATER_QUOTE_STATE=$state")
+printf '%s\n' "$opened"
+
+# herdr 0.9 starts a plugin pane at the size of the first pane on screen (for an overlay: the
+# whole tab, frame included) and sizes it to its own framed area only at the next layout
+# request. Until then the popup is larger than its frame, which cuts off its bottom rows (the
+# comment box's hint and bottom border) and its right columns. A resize by this amount changes
+# no split, but herdr sizes every pane again after it; moater-quote redraws on the new size.
+no_change=0
+popup=$(printf '%s' "$opened" | jq -r '.result.plugin_pane.pane.pane_id // empty' 2>/dev/null || true)
+if [ -n "$popup" ]; then
+  "$herdr" pane resize --pane "$popup" --direction right --amount "$no_change" >/dev/null 2>&1 || true
+fi

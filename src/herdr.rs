@@ -50,6 +50,13 @@ impl Herdr {
         }
     }
 
+    /// A herdr run by `bin`, seen from the pane `self_pane` in the tab `tab`: tests give a
+    /// script that prints a pane list.
+    #[cfg(test)]
+    pub fn with_bin(bin: &str, self_pane: &str, tab: &str) -> Self {
+        Self { bin: bin.into(), self_pane: Some(self_pane.into()), tab: Some(tab.into()), workspace: None }
+    }
+
     pub fn call(&self, args: &[&str]) -> Result<Value, String> {
         let out = Command::new(&self.bin)
             .args(args)

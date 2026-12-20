@@ -60,6 +60,9 @@ pub struct Location {
 pub struct Snapshot {
     pub repos: Vec<Repo>,
     pub here: Location,
+    /// Checkouts git still lists whose folder is gone, with their main checkout. They are
+    /// not repos (nothing to read), but the worktree list shows them.
+    pub gone: Vec<(PathBuf, git::Worktree)>,
     /// Set when herdr could not be read; the snapshot then holds the current directory's repo.
     pub error: Option<String>,
 }
@@ -68,15 +71,22 @@ pub struct Snapshot {
 /// files are read even when no pane works in it.
 pub type Refresh = Option<PathBuf>;
 
-/// Refresh every `every`, or at once when a message arrives on `refresh`.
+/// Refresh every `every`, or at once when a message arrives on `refresh`. `cwd` is the
+/// folder moater runs in. With `here_first`, the first refresh sends a snapshot of only the
+/// checkout there and the repos of its tab before the full one (see `collect`).
 /// The thread ends when the UI drops either channel.
-pub fn spawn(herdr: Herdr, every: Duration, refresh: Receiver<Refresh>, out: Sender<Snapshot>) {
+pub fn spawn(herdr: Herdr, cwd: Option<PathBuf>, here_first: bool, every: Duration, refresh: Receiver<Refresh>, out: Sender<Snapshot>) {
     thread::spawn(move || {
         let mut selected: Option<PathBuf> = None;
         let mut sessions = claude::Sessions::default();
         let mut cache = GitCache::default();
+        // Only the first refresh sends the panel's own checkout ahead: later ones replace a
+        // full list, which must not shrink for a moment.
+        let mut early = here_first;
         loop {
-            if out.send(collect(&herdr, selected.as_deref(), &mut sessions, &mut cache)).is_err() {
+            let snap = collect(&herdr, cwd.as_deref(), selected.as_deref(), &mut sessions, &mut cache, early.then_some(&out));
+            early = false;
+            if out.send(snap).is_err() {
                 return;
             }
             let mut take = |r: Refresh| {
@@ -149,35 +159,117 @@ impl GitCache {
     }
 }
 
+/// Read the panes and the changes of the repos they work in. With `early`, the checkout
+/// moater runs in and the repos of its tab's panes are read first and sent there at once, so
+/// the panel shows its own diff before the rest is read: a large repo with many worktrees
+/// takes seconds for all of them.
 fn collect(
     herdr: &Herdr,
+    cwd: Option<&Path>,
     selected: Option<&Path>,
     sessions: &mut claude::Sessions,
     cache: &mut GitCache,
+    early: Option<&Sender<Snapshot>>,
 ) -> Snapshot {
     let (panes, error) = match herdr.panes() {
         Ok(p) => (p, None),
         Err(e) => (Vec::new(), Some(e)),
     };
-    let mut repos: BTreeMap<PathBuf, Repo> = BTreeMap::new();
-    // Every folder a pane is in: its process folder and, for Claude, its session's folder.
-    let mut pane_dirs: Vec<PathBuf> = Vec::new();
-    let mut roots: HashMap<String, Option<PathBuf>> = HashMap::new();
     let config_dirs = claude::config_dirs();
     // Our own pane runs from the plugin folder, which is not a repo the user works in.
-    for pane in panes
+    // A Claude agent can work in a worktree while its process stays in the main checkout:
+    // each other pane comes with the folder it works in.
+    let others: Vec<(&Pane, String)> = panes
         .iter()
         .filter(|p| herdr.self_pane.as_ref() != Some(&p.id))
-    {
-        // A Claude agent can work in a worktree while its process stays in the main checkout.
-        let dir = pane
-            .session
-            .as_deref()
-            .and_then(|s| sessions.session_dir(&config_dirs, &pane.dir, s))
-            .map_or_else(|| pane.dir.clone(), |d| d.display().to_string());
-        pane_dirs.push(PathBuf::from(&pane.dir));
-        pane_dirs.push(PathBuf::from(&dir));
-        let root = pane_root(&[Path::new(&dir), Path::new(&pane.dir)], |d| {
+        .map(|pane| {
+            let dir = pane
+                .session
+                .as_deref()
+                .and_then(|s| sessions.session_dir(&config_dirs, &pane.dir, s))
+                .map_or_else(|| pane.dir.clone(), |d| d.display().to_string());
+            (pane, dir)
+        })
+        .collect();
+    // Every folder a pane is in: its process folder and, for Claude, its session's folder.
+    let pane_dirs: Vec<PathBuf> = others
+        .iter()
+        .flat_map(|(pane, dir)| [PathBuf::from(&pane.dir), PathBuf::from(dir)])
+        .collect();
+    let shown: Vec<&str> = panes.iter().filter_map(|p| p.session.as_deref()).collect();
+    sessions.retain(&shown);
+    let mut roots: HashMap<String, Option<PathBuf>> = HashMap::new();
+    // The repo moater runs in is always listed, even when no other pane works in it.
+    let root_here = cwd.and_then(git::repo_root);
+    // Read our location from the live pane list: the env values go stale when the pane moves.
+    let me = panes.iter().find(|p| herdr.self_pane.as_ref() == Some(&p.id));
+    let here = Location {
+        root: root_here.as_deref().map(|r| cache.main_root(r)),
+        checkout: root_here.clone(),
+        tab: me.map(|p| p.tab.clone()).or_else(|| herdr.tab.clone()),
+        workspace: me.map(|p| p.workspace.clone()).or_else(|| herdr.workspace.clone()),
+    };
+    // Repos read for the early snapshot; this refresh does not read them again.
+    let mut done: BTreeMap<PathBuf, Repo> = BTreeMap::new();
+    if let Some(out) = early {
+        // What the first frame shows: `App::apply` selects the checkout here, then follows
+        // an agent of this tab.
+        let in_tab = others.iter().filter(|(p, _)| here.tab.as_ref() == Some(&p.tab));
+        let mut repos = group(in_tab, &mut roots);
+        if let Some(root) = &root_here {
+            repos.entry(root.clone()).or_insert_with(|| new_repo(root.clone()));
+        }
+        for repo in repos.values_mut() {
+            repo.main_root = cache.main_root(&repo.root);
+        }
+        count_panes(&mut repos, &pane_dirs);
+        load_all(repos.values_mut().collect(), cache);
+        let mut rows: Vec<Repo> = repos.values().cloned().collect();
+        rows.sort_by_key(row_order);
+        // A UI that is gone also fails the send of the full snapshot, which ends the worker.
+        let _ = out.send(Snapshot { repos: rows, here: here.clone(), gone: Vec::new(), error: error.clone() });
+        done = repos;
+    }
+    let mut repos = group(others.iter(), &mut roots);
+    if let Some(root) = &root_here {
+        repos.entry(root.clone()).or_insert_with(|| new_repo(root.clone()));
+    }
+    // Repos a pane works in (and the one here) are read every refresh; worktrees added below
+    // only when selected.
+    let mut active: Vec<PathBuf> = repos.keys().cloned().collect();
+    active.extend(selected.map(Path::to_path_buf));
+    let gone = add_worktrees(&mut repos, cache);
+    cache.retain(|p| repos.contains_key(p) || root_here.as_deref() == Some(p));
+    count_panes(&mut repos, &pane_dirs);
+    for repo in repos.values_mut() {
+        if let Some(read) = done.remove(&repo.root) {
+            repo.branch = read.branch;
+            repo.base = read.base;
+            repo.files = read.files;
+            repo.error = read.error;
+            repo.loaded = read.loaded;
+        }
+    }
+    load_all(repos.values_mut().filter(|r| active.contains(&r.root) && !r.loaded).collect(), cache);
+    let mut repos: Vec<Repo> = repos.into_values().collect();
+    repos.sort_by_key(row_order);
+    Snapshot {
+        repos,
+        here,
+        gone,
+        error,
+    }
+}
+
+/// The repos `panes` work in, each pane given with the folder it works in, with their tabs,
+/// workspaces and agents. `roots` keeps the repo of each folder already asked.
+fn group<'a>(
+    panes: impl Iterator<Item = &'a (&'a Pane, String)>,
+    roots: &mut HashMap<String, Option<PathBuf>>,
+) -> BTreeMap<PathBuf, Repo> {
+    let mut repos: BTreeMap<PathBuf, Repo> = BTreeMap::new();
+    for (pane, dir) in panes {
+        let root = pane_root(&[Path::new(dir), Path::new(&pane.dir)], |d| {
             roots
                 .entry(d.display().to_string())
                 .or_insert_with(|| git::repo_root(d))
@@ -192,44 +284,20 @@ fn collect(
             repo.workspaces.push(pane.workspace.clone());
         }
         if pane.agent.is_some() {
-            repo.agents.push(pane.clone());
+            repo.agents.push((*pane).clone());
         }
     }
-    let shown: Vec<&str> = panes.iter().filter_map(|p| p.session.as_deref()).collect();
-    sessions.retain(&shown);
-    // The repo moater runs in is always listed, even when no other pane works in it.
-    let root_here = std::env::current_dir().ok().and_then(|d| git::repo_root(&d));
-    if let Some(root) = &root_here {
-        repos.entry(root.clone()).or_insert_with(|| new_repo(root.clone()));
-    }
-    // Repos a pane works in (and the one here) are read every refresh; worktrees added below
-    // only when selected.
-    let mut active: Vec<PathBuf> = repos.keys().cloned().collect();
-    active.extend(selected.map(Path::to_path_buf));
-    add_worktrees(&mut repos, cache);
-    cache.retain(|p| repos.contains_key(p) || root_here.as_deref() == Some(p));
-    count_panes(&mut repos, &pane_dirs);
-    let cache = &*cache;
-    thread::scope(|s| {
-        for repo in repos.values_mut().filter(|r| active.contains(&r.root)) {
-            s.spawn(move || load(repo, cache));
-        }
-    });
-    // Read our location from the live pane list: the env values go stale when the pane moves.
-    let me = panes.iter().find(|p| herdr.self_pane.as_ref() == Some(&p.id));
-    let here = Location {
-        root: root_here.as_deref().map(|r| cache.main_root(r)),
-        checkout: root_here,
-        tab: me.map(|p| p.tab.clone()).or_else(|| herdr.tab.clone()),
-        workspace: me.map(|p| p.workspace.clone()).or_else(|| herdr.workspace.clone()),
-    };
-    let mut repos: Vec<Repo> = repos.into_values().collect();
-    repos.sort_by_key(row_order);
-    Snapshot {
-        repos,
-        here,
-        error,
-    }
+    repos
+}
+
+/// Repos whose changes are read at once. Each read runs `git status` over the whole
+/// checkout; in a large repo many of them at once fight for the disk and the CPU, and the
+/// last one ends later than if they ran a few at a time.
+const GIT_THREADS: usize = 4;
+
+/// `load` every repo in `repos`, `GIT_THREADS` at a time.
+fn load_all(repos: Vec<&mut Repo>, cache: &GitCache) {
+    for_each_bounded(repos, GIT_THREADS, |repo| load(repo, cache));
 }
 
 /// The repo a pane works in: the repo of the first of `dirs` (its Claude session's folder,
@@ -278,8 +346,10 @@ fn load(repo: &mut Repo, cache: &GitCache) {
 /// Set each repo's main checkout, and add every checkout git lists for it (worktrees in
 /// `.claude/worktrees`, `~/.t3`, `~/.codex` or anywhere else) with its branch, even when no
 /// pane works in them. They take the tabs and workspaces of the repo's listed checkouts, so
-/// the tab and workspace scopes show them with it.
-fn add_worktrees(repos: &mut BTreeMap<PathBuf, Repo>, cache: &GitCache) {
+/// the tab and workspace scopes show them with it. Returns the checkouts whose folder is
+/// gone, with their main checkout.
+fn add_worktrees(repos: &mut BTreeMap<PathBuf, Repo>, cache: &GitCache) -> Vec<(PathBuf, git::Worktree)> {
+    let mut gone = Vec::new();
     let mut mains: BTreeMap<PathBuf, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for repo in repos.values_mut() {
         repo.main_root = cache.main_root(&repo.root);
@@ -289,6 +359,11 @@ fn add_worktrees(repos: &mut BTreeMap<PathBuf, Repo>, cache: &GitCache) {
     }
     for (main, (tabs, workspaces)) in mains {
         for wt in git::worktrees(&main) {
+            // A gone folder has nothing to read; it is only listed.
+            if wt.gone {
+                gone.push((main.clone(), wt));
+                continue;
+            }
             let repo = repos.entry(wt.path.clone()).or_insert_with(|| new_repo(wt.path));
             // A repo a pane works in already has the main git gave it; only a repo that was
             // its own main (or is new) takes this one.
@@ -317,6 +392,23 @@ fn add_worktrees(repos: &mut BTreeMap<PathBuf, Repo>, cache: &GitCache) {
             }
         }
     }
+    gone
+}
+
+/// Run `f` on every item, on at most `limit` threads at once.
+fn for_each_bounded<T: Send>(items: Vec<T>, limit: usize, f: impl Fn(T) + Sync) {
+    let threads = limit.min(items.len());
+    let queue = Mutex::new(items.into_iter());
+    let next = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+    thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(item) = next() {
+                    f(item);
+                }
+            });
+        }
+    });
 }
 
 fn new_repo(root: PathBuf) -> Repo {
@@ -341,7 +433,7 @@ fn new_repo(root: PathBuf) -> Repo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -445,6 +537,119 @@ mod tests {
         let fresh = git::branch_base(&wt).unwrap();
         assert_eq!(after[&resolved(&wt)].base.as_ref(), Some(&fresh));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A repo with a branch worktree, a detached one and one whose folder was deleted, in a
+    /// folder of its own for the test `name`. Gives the folder and the main checkout.
+    pub(crate) fn repo_with_worktrees(name: &str) -> (PathBuf, PathBuf) {
+        use crate::git::tests::sh;
+        let dir = std::env::temp_dir().join(format!("moater-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let main = resolved(&main);
+        sh(&main, &["init", "-q", "-b", "main"]);
+        sh(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let at = |w: &str| main.join(".claude/worktrees").join(w).display().to_string();
+        sh(&main, &["worktree", "add", "-q", "-b", "feat", &at("feat")]);
+        sh(&main, &["worktree", "add", "-q", "--detach", &at("det")]);
+        sh(&main, &["worktree", "add", "-q", "-b", "old", &at("old")]);
+        std::fs::remove_dir_all(at("old")).unwrap();
+        (dir, main)
+    }
+
+    /// The snapshot a refresh makes of `main` and its checkouts, each loaded, with moater
+    /// in `main`.
+    pub(crate) fn snapshot_of(main: &Path) -> Snapshot {
+        let cache = GitCache::default();
+        let mut repos = BTreeMap::from([(main.to_path_buf(), new_repo(main.to_path_buf()))]);
+        let gone = add_worktrees(&mut repos, &cache);
+        for repo in repos.values_mut() {
+            load(repo, &cache);
+        }
+        let mut repos: Vec<Repo> = repos.into_values().collect();
+        repos.sort_by_key(row_order);
+        let here = Location { root: Some(main.to_path_buf()), checkout: Some(main.to_path_buf()), tab: None, workspace: None };
+        Snapshot { repos, here, gone, error: None }
+    }
+
+    #[test]
+    fn a_worktree_whose_folder_is_gone_is_not_a_repo_but_is_reported() {
+        let (dir, main) = repo_with_worktrees("checkouts-gone");
+        let snap = snapshot_of(&main);
+        let wt = main.join(".claude/worktrees");
+        let roots: Vec<_> = snap.repos.iter().map(|r| (r.root.clone(), r.branch.clone())).collect();
+        assert_eq!(roots, [(main.clone(), "main".into()), (wt.join("det"), roots[1].1.clone()), (wt.join("feat"), "feat".into())]);
+        assert!(roots[1].1.starts_with("detached@"), "{roots:?}");
+        let gone: Vec<_> = snap.gone.iter().map(|(m, w)| (m.clone(), w.path.clone(), w.branch.clone(), w.gone)).collect();
+        assert_eq!(gone, [(main.clone(), wt.join("old"), "old".into(), true)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A repo at `dir/name` with one commit and one uncommitted change.
+    fn changed_repo(dir: &Path, name: &str) -> PathBuf {
+        use crate::git::tests::sh;
+        let r = dir.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        let r = resolved(&r);
+        sh(&r, &["init", "-q", "-b", "main"]);
+        std::fs::write(r.join("a"), "a\n").unwrap();
+        sh(&r, &["add", "."]);
+        sh(&r, &["commit", "-q", "-m", "i"]);
+        std::fs::write(r.join("a"), "b\n").unwrap();
+        r
+    }
+
+    #[test]
+    fn the_first_snapshot_holds_the_panel_checkout_before_the_other_repos_are_read() {
+        let dir = std::env::temp_dir().join(format!("moater-here-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (here, other) = (changed_repo(&dir, "here"), changed_repo(&dir, "other"));
+        // herdr's pane list: the panel and a shell in its tab, and a shell in another tab.
+        let pane = |id: &str, tab: &str, cwd: &Path| {
+            serde_json::json!({"pane_id": id, "workspace_id": "w1", "tab_id": tab, "cwd": cwd.display().to_string()})
+        };
+        let list = serde_json::json!({"result": {"panes": [
+            pane("w1:p1", "w1:t1", &here), pane("w1:p2", "w1:t1", &here), pane("w1:p3", "w1:t2", &other)
+        ]}});
+        std::fs::write(dir.join("panes.json"), list.to_string()).unwrap();
+        let bin = dir.join("herdr");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", dir.join("panes.json").display())).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let herdr = Herdr::with_bin(bin.to_str().unwrap(), "w1:p1", "w1:t1");
+        let (refresh_tx, refresh_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        const NO_TIMED_REFRESH: Duration = Duration::from_secs(3600);
+        const WAIT: Duration = Duration::from_secs(30);
+        spawn(herdr, Some(here.clone()), true, NO_TIMED_REFRESH, refresh_rx, out_tx);
+        let loaded = |s: &Snapshot| -> Vec<(PathBuf, usize)> {
+            s.repos.iter().filter(|r| r.loaded).map(|r| (r.root.clone(), r.files.len())).collect()
+        };
+        let first = out_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(loaded(&first), [(here.clone(), 1)]);
+        assert_eq!(first.here.checkout.as_ref(), Some(&here));
+        let full = out_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(loaded(&full), [(here.clone(), 1), (other.clone(), 1)]);
+        drop(refresh_tx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_work_runs_every_item_and_never_more_than_the_limit_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const LIMIT: usize = 3;
+        const ITEMS: usize = 20;
+        let (now, most, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        for_each_bounded((0..ITEMS).collect(), LIMIT, |_| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(n, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            now.fetch_sub(1, Ordering::SeqCst);
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(done.into_inner(), ITEMS);
+        assert!(most.into_inner() <= LIMIT);
     }
 
     /// Merge main into the worktree branch, so its merge base moves.

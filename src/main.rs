@@ -41,6 +41,9 @@ use crossterm::{cursor, execute, terminal};
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// Input poll timeout. It also bounds how late the "updated Ns ago" clock ticks.
 const INPUT_POLL: Duration = Duration::from_millis(250);
+/// Input poll timeout until the first snapshot is in. The loop checks for snapshots only
+/// between polls, and the panel is empty until the first one is drawn.
+const STARTUP_POLL: Duration = Duration::from_millis(10);
 
 const USAGE: &str = "moater (moaterminal): diff viewer for the git repos your herdr panes work in.
 
@@ -73,7 +76,7 @@ fn run() -> io::Result<()> {
     let view = app::View::from_env_value(std::env::var(app::VIEW_ENV).ok().as_deref());
     let (snap_tx, snap_rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
-    worker::spawn(herdr.clone(), REFRESH_EVERY, refresh_rx, snap_tx);
+    worker::spawn(herdr.clone(), std::env::current_dir().ok(), view == app::View::Diff, REFRESH_EVERY, refresh_rx, snap_tx);
 
     let mut out = BufWriter::new(io::stdout());
     enter_terminal(&mut out)?;
@@ -97,7 +100,7 @@ fn run() -> io::Result<()> {
             app.start_search();
         }
     }
-    let mut saved: Option<String> = None;
+    let mut saved = session::LastSaved::default();
     let mut dirty = true;
     let mut last_second = None;
     let mut sent_root: Option<std::path::PathBuf> = None;
@@ -106,10 +109,9 @@ fn run() -> io::Result<()> {
             // Save on every change: herdr closes the pane by ending the process, with no
             // chance to save on the way out.
             if let Some((dir, root, text)) = app.session()
-                && saved.as_ref() != Some(&text)
+                && saved.needs_save(&root, &text)
             {
                 session::save(&dir, &root, &text);
-                saved = Some(text);
             }
             let (w, h) = terminal::size()?;
             app.diff_rows = ui::diff_rows(h);
@@ -118,7 +120,8 @@ fn run() -> io::Result<()> {
             dirty = false;
         }
         let mut action = app::Action::None;
-        if event::poll(INPUT_POLL)? {
+        let poll = if app.updated.is_none() { STARTUP_POLL } else { INPUT_POLL };
+        if event::poll(poll)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
                     action = app.on_key(k);

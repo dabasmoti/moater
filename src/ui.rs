@@ -11,7 +11,7 @@ use crossterm::style::{
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, Prompt, View};
+use crate::app::{App, CheckoutHit, Focus, Prompt, View};
 use crate::diff::Kind;
 use crate::editor::Part;
 use crate::grep::RowKind;
@@ -41,7 +41,7 @@ pub const GUTTER: usize = 2 * LINE_NO_WIDTH + 2;
 const FILE_GUTTER: usize = LINE_NO_WIDTH + 1;
 /// Rows that are not text: the tab bar, the header row and the status bar.
 const DIFF_CHROME_ROWS: u16 = 3;
-const MIN_WIDTH: u16 = 20;
+pub const MIN_WIDTH: u16 = 20;
 const MIN_HEIGHT: u16 = 3;
 
 const ADD_BG: Color = Color::Rgb {
@@ -73,8 +73,10 @@ const FIND_BG: Color = Color::Rgb {
 };
 const FIND_CUR_BG: Color = Color::Yellow;
 const ACCENT: Color = Color::Cyan;
+/// The letters a search matched: text hits and the filtered worktree list.
+const MATCH_ST: St = St { fg: Some(Color::Yellow), bg: None, bold: true };
 
-const DIFF_HELP: [(&str, &str); 33] = [
+const DIFF_HELP: [(&str, &str); 35] = [
     ("[ ] / click a tab", "previous / next tab: Diff, then the open files"),
     ("x / click the ×", "close the shown file tab"),
     ("enter / click", "keep a preview tab (no ×) open"),
@@ -101,9 +103,11 @@ const DIFF_HELP: [(&str, &str); 33] = [
     ("h l / arrows", "scroll sideways"),
     ("f", "toggle whole file / hunks only"),
     ("a", "follow the agent of this tab again, into its worktree"),
+    ("w", "list the main checkout and worktrees; enter shows one and stops following"),
+    ("worktrees: type ↑ ↓ esc", "filter by branch or path, move; esc clears the text, then closes"),
     ("e", "open the file in $MOATER_EDITOR in a split"),
     ("r", "refresh now"),
-    ("?", "this help (any key closes)"),
+    ("?", "this help: j k pgdn pgup scroll, other keys close"),
     ("q / ctrl-c", "quit"),
     ("", ""),
     ("maximized", "comments add to the agent input; moater keeps the focus"),
@@ -123,7 +127,7 @@ const REPOS_HELP: [(&str, &str); 14] = [
     ("D", "remove the selected worktree (git refuses uncommitted work)"),
     ("w", "scope: this repo -> tab -> workspace -> all"),
     ("r", "refresh now"),
-    ("?", "this help (any key closes)"),
+    ("?", "this help: j k pgdn pgup scroll, other keys close"),
     ("esc / q / ctrl-c", "close"),
     ("", ""),
     ("dim rows", "worktrees nobody works in: their files load when selected"),
@@ -162,6 +166,27 @@ fn seg(text: impl Into<String>, st: St) -> Seg {
     (text.into(), st)
 }
 
+/// Rows of the screen the help leaves for its lines: its title and the footer take two.
+const HELP_CHROME_ROWS: usize = 2;
+
+/// The help of the view `app` shows.
+fn help_keys(app: &App) -> &'static [(&'static str, &'static str)] {
+    match app.view {
+        View::Diff => &DIFF_HELP,
+        View::Repos => &REPOS_HELP,
+    }
+}
+
+/// Lines of the help on screen. `diff_rows` is set from the pane height before each draw.
+pub fn help_rows(app: &App) -> usize {
+    (app.diff_rows + usize::from(DIFF_CHROME_ROWS)).saturating_sub(HELP_CHROME_ROWS).max(1)
+}
+
+/// The largest `help_scroll`: the last help line at the bottom of the screen.
+pub fn help_max_scroll(app: &App) -> usize {
+    help_keys(app).len().saturating_sub(help_rows(app))
+}
+
 pub fn diff_rows(height: u16) -> usize {
     usize::from(height.saturating_sub(DIFF_CHROME_ROWS))
 }
@@ -188,12 +213,12 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
         let (w, body) = (usize::from(width), usize::from(height - 1));
         if app.view == View::Repos {
             if app.help {
-                draw_help(out, &REPOS_HELP, 0, w, body)?;
+                draw_help(out, app, w, body)?;
             } else {
                 draw_repos(out, app, w, body)?;
             }
         } else if app.help {
-            draw_help(out, &DIFF_HELP, 0, w, body)?;
+            draw_help(out, app, w, body)?;
         } else {
             let lay = layout(app, w);
             draw_tab_bar(out, app, w)?;
@@ -285,6 +310,8 @@ fn draw_tab_bar(out: &mut impl Write, app: &App, w: usize) -> io::Result<()> {
             fg(Color::Black)
                 .on(if text_focused { ACCENT } else { Color::Grey })
                 .bold()
+        } else if matches!(s.target, crate::tabs::Target::More(_)) {
+            fg(ACCENT).on(BAR_BG)
         } else {
             St::default().on(BAR_BG)
         };
@@ -398,6 +425,56 @@ fn draw_files_list(out: &mut impl Write, app: &App, width: usize) -> io::Result<
     Ok(())
 }
 
+/// Rows of the worktree list open over the Diff tab.
+pub fn checkout_list_rows(app: &App) -> usize {
+    app.checkout_hits().len().min(app.diff_rows)
+}
+
+/// The worktree list, open over the top of the shown tab's text, like the changed files.
+fn draw_checkouts(out: &mut impl Write, app: &App, width: usize) -> io::Result<()> {
+    let rows = app.checkout_hits();
+    let offset = app.checkouts_offset();
+    let sel = app.checkouts.as_ref().map(|c| c.sel);
+    for (y, r) in rows.iter().enumerate().skip(offset).take(checkout_list_rows(app)) {
+        let selected = sel == Some(y);
+        let fill = St::default().on(if selected { SEL_BG } else { BAR_BG });
+        let at = usize::from(TAB_BAR_ROWS) + 1 + y - offset;
+        row(out, 0, at as u16, width, &checkout_segs(r, selected), fill)?;
+    }
+    Ok(())
+}
+
+/// One row of the worktree list: the selection marker, `●` on the shown checkout, the
+/// branch and the path from the main checkout, with the letters the filter matched
+/// marked. A checkout whose folder is gone is dim.
+fn checkout_segs(h: &CheckoutHit, selected: bool) -> Vec<Seg> {
+    let r = &h.row;
+    let (label_st, mark_st) = if r.gone { (fg(DIM), fg(DIM)) } else { (St::default().bold(), fg(ACCENT)) };
+    let mut segs = vec![
+        seg(if selected { "▌" } else { " " }, fg(ACCENT)),
+        seg(if r.current { "●" } else { " " }, mark_st),
+        seg(" ", St::default()),
+    ];
+    segs.extend(marked_segs(&r.label, &h.label_marks, label_st));
+    segs.push(seg("  ", St::default()));
+    segs.extend(marked_segs(&r.rel, &h.rel_marks, fg(DIM)));
+    segs.push(seg(if r.gone { "  (folder gone)" } else { "" }, fg(DIM)));
+    segs
+}
+
+/// `text` in style `base`, the chars at the sorted indexes `marks` in the match style.
+fn marked_segs(text: &str, marks: &[usize], base: St) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    for (i, c) in text.chars().enumerate() {
+        let st = if marks.binary_search(&i).is_ok() { MATCH_ST } else { base };
+        match out.last_mut() {
+            Some((t, s)) if *s == st => t.push(c),
+            _ => out.push((c.to_string(), st)),
+        }
+    }
+    out
+}
+
 fn title_style(focused: bool) -> St {
     if focused { fg(ACCENT).bold() } else { fg(DIM) }
 }
@@ -498,17 +575,24 @@ fn draw_repos(out: &mut impl Write, app: &App, width: usize, rows: usize) -> io:
     Ok(())
 }
 
-/// The key list of one view, from column `x`.
-fn draw_help(out: &mut impl Write, keys: &[(&str, &str)], x: u16, width: usize, rows: usize) -> io::Result<()> {
-    row(out, x, 0, width, &[seg(" moaterminal keys", fg(ACCENT).bold())], St::default())?;
+/// The key list of the shown view, from its `help_scroll` line.
+fn draw_help(out: &mut impl Write, app: &App, width: usize, rows: usize) -> io::Result<()> {
+    let keys = help_keys(app);
+    let max = help_max_scroll(app);
+    let offset = app.help_scroll.min(max);
+    let mut title = vec![seg(" moaterminal keys", fg(ACCENT).bold())];
+    if max > 0 {
+        title.push(seg(format!("  {}-{} of {} · j k pgup pgdn scroll", offset + 1, (offset + help_rows(app)).min(keys.len()), keys.len()), fg(DIM)));
+    }
+    row(out, 0, 0, width, &title, St::default())?;
     for y in 0..rows.saturating_sub(1) {
-        let segs = keys.get(y).map(|(k, d)| {
+        let segs = keys.get(offset + y).map(|(k, d)| {
             vec![
                 seg(format!("  {k:<22}"), fg(Color::Yellow)),
                 seg(*d, St::default()),
             ]
         });
-        row(out, x, (1 + y) as u16, width, segs.as_deref().unwrap_or(&[]), St::default())?;
+        row(out, 0, (1 + y) as u16, width, segs.as_deref().unwrap_or(&[]), St::default())?;
     }
     Ok(())
 }
@@ -517,7 +601,16 @@ fn draw_help(out: &mut impl Write, keys: &[(&str, &str)], x: u16, width: usize, 
 fn draw_content(out: &mut impl Write, app: &App, width: usize, rows: usize) -> io::Result<()> {
     let top = TAB_BAR_ROWS;
     let text_rows = rows.saturating_sub(1);
-    let title = if app.comment.is_none() && app.selection.is_some() {
+    let title = if let Some(list) = &app.checkouts {
+        vec![
+            seg(" worktrees ", fg(Color::Black).on(ACCENT).bold()),
+            seg(" / ", fg(ACCENT).bold()),
+            seg(&list.query, St::default()),
+            seg("▏", fg(ACCENT)),
+            seg(format!("  {}/{}", app.checkout_hits().len(), app.checkout_rows().len()), fg(DIM)),
+            seg("  ↑ ↓ move · enter show · esc clear / close", fg(DIM)),
+        ]
+    } else if app.comment.is_none() && app.selection.is_some() {
         vec![seg(
             " select lines: j k extend · c or enter comment · esc cancel",
             fg(Color::Black).on(ACCENT).bold(),
@@ -589,6 +682,9 @@ fn draw_content(out: &mut impl Write, app: &App, width: usize, rows: usize) -> i
     }
     if app.focus == Focus::Files && !file {
         draw_files_list(out, app, width)?;
+    }
+    if app.checkouts.is_some() {
+        draw_checkouts(out, app, width)?;
     }
     if let (Some(c), Some((lo, hi))) = (&app.comment, sel) {
         draw_comment_box(out, app, c, (lo, hi), width, text_rows)?;
@@ -856,7 +952,7 @@ fn char_width(c: char) -> usize {
     c.width().unwrap_or(0)
 }
 
-fn text_width(s: &str) -> usize {
+pub fn text_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
 }
 
@@ -869,7 +965,7 @@ fn hit_segs(line: &str, matcher: &crate::grep::Matcher, base: St) -> Vec<Seg> {
     let mut at = 0;
     for (a, b) in matcher.ranges(line) {
         out.push(seg(&line[at..a], base));
-        out.push(seg(&line[a..b], fg(Color::Yellow).bold()));
+        out.push(seg(&line[a..b], MATCH_ST));
         at = b;
     }
     out.push(seg(&line[at..], base));
@@ -1024,6 +1120,64 @@ fn pad(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::CheckoutRow;
+
+    #[test]
+    fn a_gone_worktree_row_is_dimmed_and_the_shown_one_is_marked() {
+        let row = |current, gone| CheckoutHit {
+            row: CheckoutRow {
+                root: "/r/.claude/worktrees/w".into(),
+                label: "w".into(),
+                rel: ".claude/worktrees/w".into(),
+                current,
+                gone,
+            },
+            label_marks: Vec::new(),
+            rel_marks: Vec::new(),
+        };
+        let text = |segs: &[Seg]| segs.iter().map(|(t, _)| t.as_str()).collect::<String>();
+        let gone = checkout_segs(&row(false, true), false);
+        assert!(text(&gone).contains("gone"), "{}", text(&gone));
+        assert!(gone.iter().all(|(t, st)| t.trim().is_empty() || st.fg == Some(DIM)), "{gone:?}");
+        let shown = checkout_segs(&row(true, false), true);
+        assert!(text(&shown).starts_with("▌● w"), "{}", text(&shown));
+        assert!(shown.iter().any(|(t, st)| t == "w" && st.fg != Some(DIM)), "{shown:?}");
+        let other = checkout_segs(&row(false, false), false);
+        assert_eq!(text(&other), "   w  .claude/worktrees/w");
+        // The letters the filter matched stand out, the text stays the same.
+        let mut hit = row(false, false);
+        hit.rel_marks = vec![1, 2];
+        let segs = checkout_segs(&hit, false);
+        assert_eq!(text(&segs), "   w  .claude/worktrees/w");
+        assert!(segs.iter().any(|(t, st)| t == "cl" && *st == MATCH_ST), "{segs:?}");
+    }
+
+    #[test]
+    fn many_tabs_leave_the_tree_and_expand_buttons_in_place() {
+        const NARROW: usize = 40;
+        let mut app = App::new(crate::herdr::Herdr::from_env(), View::Diff);
+        for i in 0..10 {
+            app.tabs.pin(std::path::Path::new(&format!("/f{i}.rs")), None);
+        }
+        let mut out = Vec::new();
+        draw_tab_bar(&mut out, &app, NARROW).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(TREE_BUTTON) && text.contains(EXPAND_BUTTON), "{text}");
+    }
+
+    #[test]
+    fn the_help_scrolled_to_its_end_shows_its_last_line() {
+        const SHORT_ROWS: usize = 5;
+        let mut app = App::new(crate::herdr::Herdr::from_env(), View::Diff);
+        app.diff_rows = SHORT_ROWS;
+        app.help_scroll = help_max_scroll(&app);
+        let mut out = Vec::new();
+        draw_help(&mut out, &app, 100, help_rows(&app) + 1).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let last = DIFF_HELP[DIFF_HELP.len() - 1].1;
+        assert!(text.contains(last), "{text}");
+        assert!(!text.contains(DIFF_HELP[0].1), "{text}");
+    }
 
     #[test]
     fn clean_removes_escapes_and_expands_tabs() {

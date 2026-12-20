@@ -79,3 +79,30 @@ fn a_link_planted_as_the_selection_file_is_not_written_through() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// herdr 0.9 starts a plugin pane at the size of the first pane on screen and sizes it to its
+/// own framed area only at the next layout request, so the popup was taller and wider than its
+/// frame and lost its bottom rows (the comment box's hint and bottom border). quote.sh asks for
+/// that layout pass with a resize that changes no split.
+#[test]
+fn the_popup_is_sized_to_its_frame_once_open() {
+    let dir = setup("resize");
+    let log = dir.join("calls.log");
+    let herdr = dir.join("fake-herdr");
+    std::fs::write(
+        &herdr,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1 $2 $3\" = 'plugin pane open' ] && \
+             echo '{{\"result\":{{\"plugin_pane\":{{\"pane\":{{\"pane_id\":\"w:p9\"}}}}}}}}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    assert!(run(&dir));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].starts_with("plugin pane open "), "{calls:?}");
+    assert_eq!(calls[1], "pane resize --pane w:p9 --direction right --amount 0");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

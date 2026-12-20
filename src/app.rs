@@ -390,6 +390,19 @@ pub enum Action {
     Exec(Picker),
 }
 
+/// `path` as a path from `base`, with `..` where it lies outside: worktrees can live
+/// beside the main checkout or anywhere else. `.` for `base` itself.
+pub fn relative(path: &Path, base: &Path) -> String {
+    let (p, b): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let common = p.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out = PathBuf::new();
+    for _ in common..b.len() {
+        out.push("..");
+    }
+    out.extend(&p[common..]);
+    if out.as_os_str().is_empty() { ".".into() } else { out.display().to_string() }
+}
+
 /// What a finished worktree command reports: the status message and, when Claude is to
 /// start in the new worktree, the account picker to run.
 type JobResult = Result<(String, Option<Picker>), String>;
@@ -468,6 +481,8 @@ pub struct App {
     pub hscroll: usize,
     pub full: bool,
     pub help: bool,
+    /// The first line of the help shown: a short pane does not hold all of it.
+    pub help_scroll: usize,
     /// Status bar message and whether it is an error.
     pub message: Option<(String, bool)>,
     pub updated: Option<Instant>,
@@ -492,6 +507,54 @@ pub struct App {
     pub find: Option<Find>,
     /// The text of the last find bar, for the next `ctrl+f`.
     find_last: String,
+    /// The worktree list (`w`), while it is open over the shown tab.
+    pub checkouts: Option<Checkouts>,
+    /// Checkouts git lists whose folder is gone, with their main checkout, from the last
+    /// refresh.
+    gone: Vec<(PathBuf, crate::git::Worktree)>,
+}
+
+/// The open worktree list: its filter text and the selected one of the rows it shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checkouts {
+    pub query: String,
+    /// Index into `App::checkout_hits`.
+    pub sel: usize,
+    /// The checkout at `sel`. Every refresh builds the rows again, and they can come in
+    /// another order (an agent starts) or fewer, so `sel` is found again from this.
+    pub root: Option<PathBuf>,
+}
+
+/// A row the worktree list shows, with the char indexes of its label and of its path that
+/// the filter matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutHit {
+    pub row: CheckoutRow,
+    pub label_marks: Vec<usize>,
+    pub rel_marks: Vec<usize>,
+}
+
+/// The name of a checkout for the user: its branch, or its folder name when it is detached.
+fn checkout_label(root: &Path, branch: &str) -> String {
+    if branch.is_empty() || branch.starts_with(git::DETACHED) {
+        root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
+    } else {
+        branch.to_string()
+    }
+}
+
+/// One row of the worktree list: the main checkout or a worktree of the shown repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutRow {
+    pub root: PathBuf,
+    /// The branch, or the folder name when the checkout is detached.
+    pub label: String,
+    /// The path from the main checkout, `.` for the main checkout itself.
+    pub rel: String,
+    /// The panel shows this checkout now.
+    pub current: bool,
+    /// Its folder is gone: listed, but it cannot be shown.
+    pub gone: bool,
 }
 
 impl App {
@@ -536,6 +599,7 @@ impl App {
             hscroll: 0,
             full: false,
             help: false,
+            help_scroll: 0,
             message: None,
             updated: None,
             herdr_error: None,
@@ -547,6 +611,201 @@ impl App {
             text_cols: 1,
             find: None,
             find_last: String::new(),
+            checkouts: None,
+            gone: Vec::new(),
+        }
+    }
+
+    /// The rows of the worktree list, from the last refresh (no git call): the main checkout
+    /// and the worktrees of the shown repo, then those whose folder is gone.
+    pub fn checkout_rows(&self) -> Vec<CheckoutRow> {
+        let Some(shown) = self.repo() else {
+            return Vec::new();
+        };
+        let main = &shown.main_root;
+        let row = |root: &Path, branch: &str, gone: bool| CheckoutRow {
+            root: root.to_path_buf(),
+            label: checkout_label(root, branch),
+            rel: relative(root, main),
+            current: !gone && root == shown.root,
+            gone,
+        };
+        let mut rows: Vec<CheckoutRow> =
+            self.repos.iter().filter(|r| &r.main_root == main).map(|r| row(&r.root, &r.branch, false)).collect();
+        rows.extend(self.gone.iter().filter(|(m, _)| m == main).map(|(_, w)| row(&w.path, &w.branch, true)));
+        rows
+    }
+
+    /// The rows the open worktree list shows. With no filter text: every row, in order.
+    /// With one: the rows whose branch and path match it as the file search matches a path
+    /// (each word in order, letters may be apart, case ignored), best first.
+    pub fn checkout_hits(&self) -> Vec<CheckoutHit> {
+        let query = self.checkouts.as_ref().map_or("", |c| c.query.as_str());
+        let rows = self.checkout_rows();
+        let whole = |row: CheckoutRow| CheckoutHit { row, label_marks: Vec::new(), rel_marks: Vec::new() };
+        if query.trim().is_empty() {
+            return rows.into_iter().map(whole).collect();
+        }
+        // The branch and the path as one text, so one word can match each; a word never
+        // holds the space between them.
+        let text = |r: &CheckoutRow| format!("{} {}", r.label, r.rel);
+        let mut scored: Vec<(i64, usize, CheckoutRow)> = rows
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, r)| tree::score(query, &text(&r)).map(|s| (s, i, r)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .map(|(_, _, row)| {
+                let n = row.label.chars().count();
+                let (label_marks, rel): (Vec<usize>, Vec<usize>) =
+                    tree::positions(query, &text(&row)).into_iter().partition(|&i| i < n);
+                let rel_marks = rel.into_iter().filter_map(|i| i.checked_sub(n + 1)).collect();
+                CheckoutHit { row, label_marks, rel_marks }
+            })
+            .collect()
+    }
+
+    /// `w`: open the worktree list on the shown checkout.
+    fn open_checkouts(&mut self) {
+        let rows = self.checkout_rows();
+        if rows.is_empty() {
+            self.message = Some(("no repo to list the worktrees of".into(), true));
+            return;
+        }
+        // The changed-files list takes the same rows of the screen.
+        if self.focus == Focus::Files {
+            self.focus = Focus::Diff;
+        }
+        self.checkouts = Some(Checkouts::default());
+        self.select_current_checkout();
+    }
+
+    /// Put the cursor of the open worktree list on row `i` of the rows it shows (the last
+    /// one when `i` is past the end) and keep which checkout that is.
+    fn select_checkout_row(&mut self, i: usize) {
+        let hits = self.checkout_hits();
+        if let Some(list) = self.checkouts.as_mut() {
+            list.sel = i.min(hits.len().saturating_sub(1));
+            list.root = hits.get(list.sel).map(|h| h.row.root.clone());
+        }
+    }
+
+    /// Put the cursor of the open worktree list on the checkout the panel shows.
+    fn select_current_checkout(&mut self) {
+        let i = self.checkout_hits().iter().position(|h| h.row.current).unwrap_or(0);
+        self.select_checkout_row(i);
+    }
+
+    /// After a refresh, put the cursor of the open worktree list back on the checkout it
+    /// was on; when that one is gone, on the row at the same place.
+    fn refind_checkout(&mut self) {
+        let Some(list) = self.checkouts.as_ref() else {
+            return;
+        };
+        let (sel, root) = (list.sel, list.root.clone());
+        let i = root.and_then(|r| self.checkout_hits().iter().position(|h| h.row.root == r));
+        self.select_checkout_row(i.unwrap_or(sel));
+    }
+
+    /// Keys of the open worktree list. It takes every key, like the other lists over the
+    /// panel, so a key meant for it never scrolls the diff under it. Letters type into the
+    /// filter, as in the tree's search, so the arrows and ctrl+n / ctrl+p move.
+    fn checkouts_key(&mut self, k: KeyEvent, ctrl: bool) -> Action {
+        let Some(list) = self.checkouts.as_mut() else {
+            return Action::None;
+        };
+        match k.code {
+            KeyCode::Char('c') if ctrl => return Action::Quit,
+            KeyCode::Down => self.move_checkout(1, true),
+            KeyCode::Up => self.move_checkout(1, false),
+            KeyCode::Char('n') if ctrl => self.move_checkout(1, true),
+            KeyCode::Char('p') if ctrl => self.move_checkout(1, false),
+            KeyCode::Enter => self.pick_checkout(),
+            // The first Esc only clears the text, so a long filter is not typed again to fix it.
+            KeyCode::Esc if !list.query.is_empty() => {
+                list.query.clear();
+                self.select_current_checkout();
+            }
+            KeyCode::Esc => self.checkouts = None,
+            KeyCode::Char('u') if ctrl => {
+                list.query.clear();
+                self.select_current_checkout();
+            }
+            KeyCode::Backspace => {
+                list.query.pop();
+                self.select_checkout_row(0);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                list.query.push(c);
+                self.select_checkout_row(0);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn move_checkout(&mut self, n: usize, down: bool) {
+        let Some(sel) = self.checkouts.as_ref().map(|c| c.sel) else {
+            return;
+        };
+        self.select_checkout_row(if down { sel + n } else { sel.saturating_sub(n) });
+    }
+
+    /// Show the selected checkout of the worktree list in the panel. A checkout whose folder
+    /// is gone has nothing to show, so the list stays open.
+    fn pick_checkout(&mut self) {
+        let Some(row) = self.checkouts.as_ref().and_then(|c| self.checkout_hits().into_iter().nth(c.sel)) else {
+            return;
+        };
+        let row = row.row;
+        if row.gone {
+            self.message = Some((format!("{} no longer exists", row.rel), true));
+            return;
+        }
+        let Some(i) = self.repos.iter().position(|r| r.root == row.root) else {
+            return;
+        };
+        self.checkouts = None;
+        // The user chose this checkout: the next refresh must not follow the agent away.
+        self.follow_agent = false;
+        if i != self.repo_sel {
+            self.repo_sel = i;
+            self.agent_sel = None;
+            self.file_sel = 0;
+            self.reload_diff();
+        }
+        self.enter_root();
+        self.message = Some((format!("showing {}; a follows the agent again", row.label), false));
+    }
+
+    /// First row of the worktree list on screen, so the selected one shows.
+    pub fn checkouts_offset(&self) -> usize {
+        self.checkouts.as_ref().map_or(0, |c| (c.sel + 1).saturating_sub(ui::checkout_list_rows(self)))
+    }
+
+    /// The mouse over the open worktree list: the wheel moves it, a click on a row shows that
+    /// checkout, a click anywhere else closes the list.
+    fn checkouts_mouse(&mut self, kind: MouseEventKind, row: u16, on_list_cols: bool) {
+        match kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                self.move_checkout(WHEEL_ROWS, kind == MouseEventKind::ScrollDown)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let picked = usize::from(row)
+                    .checked_sub(usize::from(ui::TAB_BAR_ROWS) + 1)
+                    .filter(|r| on_list_cols && *r < ui::checkout_list_rows(self))
+                    .map(|r| self.checkouts_offset() + r);
+                match picked {
+                    Some(i) => {
+                        self.select_checkout_row(i);
+                        self.pick_checkout();
+                    }
+                    None => self.checkouts = None,
+                }
+            }
+            _ => {}
         }
     }
 
@@ -572,12 +831,24 @@ impl App {
         self.all = snap.repos;
         self.herdr_error = snap.error;
         self.here = snap.here;
+        self.gone = snap.gone;
         self.updated = Some(Instant::now());
-        self.rescope();
+        let lost = self.rescope();
         if first {
             self.select_checkout_here();
         }
+        // The checkout the user picked is gone (its worktree was removed): with nothing
+        // picked any more, the panel follows the agent again, and says why it moved.
+        let lost = lost.filter(|_| self.view == View::Diff && !self.follow_agent);
+        if lost.is_some() {
+            self.follow_agent = true;
+        }
         self.follow_tab_agent();
+        if let Some(gone) = lost {
+            let other = self.repo().map_or_else(|| "nothing".to_string(), |r| checkout_label(&r.root, &r.branch));
+            self.message = Some((format!("{gone} is gone; showing {other}"), false));
+        }
+        self.refind_checkout();
         self.enter_root();
         // The user can leave the maximized pane with herdr's own key: the count ends there.
         if self.comments_sent > 0 && !self.herdr.zoomed() {
@@ -634,15 +905,18 @@ impl App {
         }
     }
 
-    /// Lines are selected or commented on, or a worktree question is open: the shown repo
-    /// and lines must stay.
+    /// Lines are selected or commented on, or a worktree question or the worktree list is
+    /// open: the shown repo and lines must stay. The list's rows are the worktrees of the
+    /// shown repo, so following an agent into another repo would change them under the user.
     fn busy(&self) -> bool {
-        self.selection.is_some() || self.comment.is_some() || self.prompt.is_some()
+        self.selection.is_some() || self.comment.is_some() || self.prompt.is_some() || self.checkouts.is_some()
     }
 
     /// Rebuild the visible repo list, keeping the selected repo and file when they still exist.
-    fn rescope(&mut self) {
+    /// Returns the name of the selected checkout when it is no longer in the list.
+    fn rescope(&mut self) -> Option<String> {
         let keep_root = self.repo().map(|r| r.root.clone());
+        let keep_label = self.repo().map(|r| checkout_label(&r.root, &r.branch));
         let keep_agent = self.agent().map(|p| p.id.clone());
         let keep_file = self.file().map(|f| f.path.clone());
         self.repos = self
@@ -671,6 +945,7 @@ impl App {
         if self.selection.is_none() {
             self.reload_diff();
         }
+        keep_label.filter(|_| same_repo.is_none())
     }
 
     /// Root the tree and tabs belong to: the selected repo, else the repo or folder moater
@@ -697,6 +972,8 @@ impl App {
         self.session_root = Some(root.clone());
         self.tabs = Tabs::default();
         self.explorer = Some(Explorer::new(root.clone()));
+        // A marked line belongs to the file of the checkout left behind.
+        self.cursor_line = None;
         if self.viewing.is_some() {
             self.viewing = None;
             self.diff_key = None;
@@ -955,6 +1232,12 @@ impl App {
         true
     }
 
+    /// Move the help `n` lines, within its lines.
+    fn scroll_help(&mut self, n: usize, down: bool) {
+        let max = ui::help_max_scroll(self);
+        self.help_scroll = if down { (self.help_scroll + n).min(max) } else { self.help_scroll.saturating_sub(n) };
+    }
+
     fn max_scroll(&self) -> usize {
         self.diff.len().saturating_sub(self.diff_rows)
     }
@@ -962,7 +1245,17 @@ impl App {
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
-            self.help = false;
+            let page = ui::help_rows(self);
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => self.scroll_help(1, true),
+                KeyCode::Char('k') | KeyCode::Up => self.scroll_help(1, false),
+                KeyCode::PageDown => self.scroll_help(page, true),
+                KeyCode::PageUp => self.scroll_help(page, false),
+                _ => {
+                    self.help = false;
+                    self.help_scroll = 0;
+                }
+            }
             return Action::None;
         }
         if let Some(c) = self.comment.as_mut() {
@@ -978,6 +1271,9 @@ impl App {
         }
         if self.prompt.is_some() {
             return self.prompt_key(k, ctrl);
+        }
+        if self.view == View::Diff && self.checkouts.is_some() {
+            return self.checkouts_key(k, ctrl);
         }
         match self.view {
             View::Repos => self.repos_key(k, ctrl),
@@ -1093,6 +1389,7 @@ impl App {
                 self.enter_root();
                 self.message = Some(("following the agent of this tab".into(), false));
             }
+            KeyCode::Char('w') => self.open_checkouts(),
             KeyCode::Char('e') => self.open_editor(),
             KeyCode::Char('?') => self.help = true,
             _ => {}
@@ -1362,8 +1659,9 @@ impl App {
         };
         match next.and_then(|p| self.tabs.find(&p)) {
             Some(j) => {
-                // The closed tab saved nothing to come back to.
-                self.viewing = None;
+                // The closed tab saves nothing to come back to, and the Diff tab keeps the
+                // place it saved: a path in no tab makes the switch save neither.
+                self.viewing = Some(PathBuf::new());
                 self.switch_tab(j);
             }
             None => {
@@ -1379,6 +1677,7 @@ impl App {
     /// The Diff tab after the last file tab closed, at the place it had.
     fn show_diff_from_closed(&mut self) {
         self.viewing = None;
+        self.cursor_line = None;
         self.reload_diff();
         if let Some((key, scroll, hscroll)) = self.diff_pos.take()
             && self.diff_key.as_ref() == Some(&key)
@@ -1556,6 +1855,14 @@ impl App {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
         );
         let down = m.kind == MouseEventKind::ScrollDown;
+        // The help covers the whole pane: the wheel scrolls it, and a click must not act on
+        // the tabs and lines hidden under it.
+        if self.help {
+            if wheel {
+                self.scroll_help(WHEEL_ROWS, down);
+            }
+            return;
+        }
         if self.view == View::Repos {
             if wheel && self.prompt.is_none() {
                 self.move_by(WHEEL_ROWS, down);
@@ -1569,6 +1876,9 @@ impl App {
         // else could show other lines under the box and lose the typed text.
         if self.comment.is_some() && !(wheel && !on_tree) {
             return;
+        }
+        if self.checkouts.is_some() {
+            return self.checkouts_mouse(m.kind, m.row, col < lay.content);
         }
         let click = m.kind == MouseEventKind::Down(MouseButton::Left);
         if m.row < ui::TAB_BAR_ROWS {
@@ -1708,7 +2018,7 @@ impl App {
         match span.target {
             Target::Diff => self.show_diff(),
             Target::File(i) if span.on_close(col) => self.close_tab(Some(i)),
-            Target::File(i) => self.switch_tab(i),
+            Target::File(i) | Target::More(i) => self.switch_tab(i),
             Target::Preview => self.pin_shown(),
         }
     }
@@ -2340,6 +2650,7 @@ mod tests {
         app.apply(Snapshot {
             repos: vec![repo(&[], &[]), wt.clone()],
             here,
+            gone: Vec::new(),
             error: None,
         });
         assert_eq!(app.repo().map(|r| r.root.clone()), Some(wt.root));
@@ -2361,6 +2672,7 @@ mod tests {
         app.apply(Snapshot {
             repos: vec![a, b],
             here,
+            gone: Vec::new(),
             error: None,
         });
         app
@@ -2891,6 +3203,121 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `n` files `f0.rs`.. in the panel root, kept open as tabs.
+    fn many_tabs(app: &mut App, n: usize) {
+        let root = app.panel_root();
+        for i in 0..n {
+            let path = root.join(format!("f{i}.rs"));
+            std::fs::write(&path, "x\n").unwrap();
+            app.tabs.pin(&path, None);
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_hidden_tabs_mark_shows_the_next_hidden_tab() {
+        // 40 columns leave 29 for the tabs: Diff, two file tabs and the mark.
+        const NARROW: usize = 40;
+        let (dir, mut app) = panel_app("tab-overflow");
+        many_tabs(&mut app, 10);
+        app.on_mouse(click(0, 0), NARROW);
+        assert_eq!(app.viewing, None);
+        let bar = app.tabs.bar(None, ui::tabs_width(NARROW));
+        let mark = bar.iter().find(|s| s.label.contains('›')).expect("a mark for the hidden tabs").clone();
+        app.on_mouse(click(mark.start as u16, 0), NARROW);
+        assert_eq!(shown_name(&app).as_deref(), Some("f2.rs"));
+        // The left mark goes back to the nearest hidden tab on that side.
+        for _ in 0..7 {
+            app.on_key(key(']'));
+        }
+        assert_eq!(shown_name(&app).as_deref(), Some("f9.rs"));
+        let bar = app.tabs.bar(app.viewing.as_deref(), ui::tabs_width(NARROW));
+        let mark = bar.iter().find(|s| s.label.contains('‹')).expect("a mark for the tabs on the left").clone();
+        app.on_mouse(click(mark.start as u16, 0), NARROW);
+        assert_eq!(shown_name(&app).as_deref(), Some("f7.rs"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_a_file_tab_keeps_the_place_of_the_diff_tab() {
+        let (dir, mut app) = panel_app("close-keeps-diff");
+        let root = app.here.root.clone().unwrap();
+        let long: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(root.join("a.rs"), long).unwrap();
+        app.repos[0].files = vec![crate::git::FileChange {
+            status: " M".into(),
+            path: "a.rs".into(),
+            orig_path: None,
+            added: None,
+            removed: None,
+        }];
+        app.diff_rows = 5;
+        app.reload_diff();
+        app.scroll = 7;
+        open_tabs(&mut app, &["b.rs", "c.rs"]);
+        app.on_key(key('x'));
+        assert_eq!(shown_name(&app).as_deref(), Some("b.rs"));
+        app.on_key(key('['));
+        assert_eq!(app.viewing, None);
+        assert_eq!(app.scroll, 7);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_line_mark_of_a_text_hit_goes_with_its_file() {
+        let (dir, mut app) = panel_app("stale-mark");
+        app.cursor_line = None;
+        open_tabs(&mut app, &["a.rs"]);
+        app.go_line(2);
+        app.on_key(key('x'));
+        assert_eq!(app.viewing, None);
+        assert_eq!(app.cursor_line, None, "closing the last tab");
+
+        open_tabs(&mut app, &["a.rs"]);
+        app.go_line(2);
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        app.repos[0].root = other;
+        app.enter_root();
+        assert_eq!(app.viewing, None);
+        assert_eq!(app.cursor_line, None, "another checkout");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_checkout_gets_its_own_tabs_back_after_a_switch() {
+        let (dir, mut app) = panel_app("switch-tabs");
+        let main = app.panel_root();
+        open_tabs(&mut app, &["a.rs", "b.rs"]);
+        let save = |app: &App| {
+            let (state, root, text) = app.session().unwrap();
+            session::save(&state, &root, &text);
+        };
+        save(&app);
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("o.rs"), "o\n").unwrap();
+        app.repos[0].root = other.clone();
+        app.enter_root();
+        assert!(app.tabs.open.is_empty(), "no tab of the other checkout");
+        app.tabs.pin(&other.join("o.rs"), None);
+        app.on_key(key(']'));
+        save(&app);
+        app.repos[0].root = main.clone();
+        app.enter_root();
+        let names = |app: &App| app.tabs.open.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app), [main.join("a.rs"), main.join("b.rs")]);
+        assert_eq!(app.viewing, Some(main.join("b.rs")));
+        // Steps walk only the tabs of this checkout.
+        app.on_key(key(']'));
+        app.on_key(key(']'));
+        assert_eq!(app.viewing, Some(main.join("a.rs")));
+        app.repos[0].root = other.clone();
+        app.enter_root();
+        assert_eq!(names(&app), [other.join("o.rs")]);
+        assert_eq!(app.viewing, Some(other.join("o.rs")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
@@ -3050,6 +3477,7 @@ mod tests {
         app.apply(Snapshot {
             repos: vec![r],
             here: Location::default(),
+            gone: Vec::new(),
             error: None,
         });
         app.agent_sel = Some(0);
@@ -3074,6 +3502,7 @@ mod tests {
         let snap = |repos| Snapshot {
             repos,
             here: Location::default(),
+            gone: Vec::new(),
             error: None,
         };
         app.apply(snap(vec![repo(&[], &[]), wt]));
@@ -3126,6 +3555,7 @@ mod tests {
         let snap = |repos: Vec<Repo>| Snapshot {
             repos,
             here: here.clone(),
+            gone: Vec::new(),
             error: None,
         };
         app.apply(snap(vec![repo(&["w1:t1"], &["w1"]), other.clone()]));
@@ -3213,6 +3643,7 @@ mod tests {
         let snap = |repos: Vec<Repo>| Snapshot {
             repos,
             here: here.clone(),
+            gone: Vec::new(),
             error: None,
         };
         app.apply(snap(vec![main.clone(), wt.clone()]));
@@ -3241,6 +3672,7 @@ mod tests {
         let snap = |repos: Vec<Repo>| Snapshot {
             repos,
             here: here.clone(),
+            gone: Vec::new(),
             error: None,
         };
         app.apply(snap(vec![main.clone(), wt.clone()]));
@@ -3275,7 +3707,7 @@ mod tests {
             tab: Some("w1:t1".into()),
             workspace: Some("w1".into()),
         };
-        let snap = || Snapshot { repos: vec![main.clone(), wt.clone()], here: here.clone(), error: None };
+        let snap = || Snapshot { repos: vec![main.clone(), wt.clone()], here: here.clone(), gone: Vec::new(), error: None };
         app.apply(snap());
         app.apply(snap());
         assert_eq!(app.repo().map(|r| r.root.clone()), Some(wt.root.clone()));
@@ -3283,6 +3715,323 @@ mod tests {
         app.on_key(key('a'));
         app.apply(snap());
         assert_eq!(app.repo().map(|r| r.root.clone()), Some(PathBuf::from("/r")));
+    }
+
+    fn rows_of(app: &App) -> Vec<(String, String, bool, bool)> {
+        app.checkout_rows().into_iter().map(|r| (r.label, r.rel, r.current, r.gone)).collect()
+    }
+
+    #[test]
+    fn w_lists_the_checkouts_and_enter_shows_one_until_a_follows_again() {
+        let (dir, main) = crate::worker::tests::repo_with_worktrees("app-checkouts");
+        let mut snap = crate::worker::tests::snapshot_of(&main);
+        // The agent of this tab works in the main checkout: following keeps the panel there.
+        snap.here.tab = Some("w1:t1".into());
+        let mut a = agent("w1:p1");
+        a.tab = "w1:t1".into();
+        a.dir = main.display().to_string();
+        snap.repos[0].agents = vec![a];
+        let (repos, here, gone) = (snap.repos.clone(), snap.here.clone(), snap.gone.clone());
+        let again = || Snapshot { repos: repos.clone(), here: here.clone(), gone: gone.clone(), error: None };
+        let mut app = diff_app();
+        app.apply(snap);
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(main.clone()));
+
+        app.on_key(key('w'));
+        let sel = |app: &App| app.checkouts.as_ref().map(|c| c.sel);
+        assert_eq!(sel(&app), Some(0));
+        let wt = |w: &str| format!(".claude/worktrees/{w}");
+        let row = |l: &str, rel: String, current, gone| (l.to_string(), rel, current, gone);
+        assert_eq!(
+            rows_of(&app),
+            [
+                row("main", ".".into(), true, false),
+                row("det", wt("det"), false, false),
+                row("feat", wt("feat"), false, false),
+                row("old", wt("old"), false, true),
+            ]
+        );
+        app.on_key(code(KeyCode::Up));
+        assert_eq!(sel(&app), Some(0));
+        for _ in 0..5 {
+            app.on_key(code(KeyCode::Down));
+        }
+        assert_eq!(sel(&app), Some(3));
+        // A worktree whose folder is gone cannot be picked.
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(sel(&app), Some(3));
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(main.clone()));
+
+        app.on_key(code(KeyCode::Up));
+        app.on_key(code(KeyCode::Enter));
+        let feat = main.join(".claude/worktrees/feat");
+        assert!(app.checkouts.is_none());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(feat.clone()));
+        assert_eq!(app.panel_root(), feat);
+        assert_eq!(app.message, Some(("showing feat; a follows the agent again".into(), false)));
+        // The next refresh does not take the panel back to the agent's checkout.
+        app.apply(again());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(feat.clone()));
+
+        // The list opens on the shown checkout; Esc closes it and changes nothing.
+        app.on_key(key('w'));
+        assert_eq!(sel(&app), Some(2));
+        assert!(rows_of(&app)[2].2);
+        app.on_key(code(KeyCode::Esc));
+        assert!(app.checkouts.is_none());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(feat.clone()));
+
+        app.on_key(key('a'));
+        app.apply(again());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(main.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn typing_in_the_worktree_list_filters_it_and_esc_clears_then_closes() {
+        let (dir, main) = crate::worker::tests::repo_with_worktrees("app-checkout-search");
+        let mut app = diff_app();
+        app.apply(crate::worker::tests::snapshot_of(&main));
+        let shown = |app: &App| app.checkout_hits().into_iter().map(|h| h.row.label).collect::<Vec<_>>();
+        let sel = |app: &App| app.checkouts.as_ref().map(|c| c.sel);
+        let typed = |app: &mut App, text: &str| text.chars().for_each(|c| _ = app.on_key(key(c)));
+        app.on_key(key('w'));
+        assert_eq!(shown(&app), ["main", "det", "feat", "old"]);
+        // j types into the filter: no checkout has a j, and Enter then picks nothing.
+        typed(&mut app, "j");
+        assert_eq!(app.checkouts.as_ref().map(|c| c.query.as_str()), Some("j"));
+        assert!(shown(&app).is_empty());
+        app.on_key(code(KeyCode::Enter));
+        assert!(app.checkouts.is_some());
+        app.on_key(code(KeyCode::Backspace));
+        assert_eq!(shown(&app), ["main", "det", "feat", "old"]);
+
+        // Fuzzy, best match first, the cursor on it; the matched letters are marked.
+        typed(&mut app, "de");
+        assert_eq!(shown(&app).first().map(String::as_str), Some("det"));
+        assert_eq!(sel(&app), Some(0));
+        assert_eq!(app.checkout_hits()[0].label_marks, [0, 1]);
+        app.on_key(code(KeyCode::Down));
+        assert_eq!(sel(&app), Some(1));
+        app.on_key(ctrl('p'));
+        assert_eq!(sel(&app), Some(0));
+        app.on_key(ctrl('n'));
+        app.on_key(code(KeyCode::Up));
+        assert_eq!(sel(&app), Some(0));
+
+        // Esc clears the text first, then closes.
+        app.on_key(code(KeyCode::Esc));
+        assert_eq!(app.checkouts.as_ref().map(|c| c.query.as_str()), Some(""));
+        assert_eq!(shown(&app).len(), 4);
+        app.on_key(code(KeyCode::Esc));
+        assert!(app.checkouts.is_none());
+
+        // The path matches too.
+        app.on_key(key('w'));
+        typed(&mut app, "worktrees/det");
+        assert_eq!(shown(&app), ["det"]);
+        assert_eq!(app.checkout_hits()[0].rel_marks.len(), "worktrees/det".len());
+        app.on_key(ctrl('u'));
+        // A checkout whose folder is gone still cannot be picked.
+        typed(&mut app, "old");
+        assert_eq!(shown(&app).first().map(String::as_str), Some("old"));
+        app.on_key(code(KeyCode::Enter));
+        assert!(app.checkouts.is_some());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(main.clone()));
+        app.on_key(ctrl('u'));
+        typed(&mut app, "feat");
+        app.on_key(code(KeyCode::Enter));
+        assert!(app.checkouts.is_none());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(main.join(".claude/worktrees/feat")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_paths_are_shown_from_the_main_checkout() {
+        let rel = |p: &str| relative(Path::new(p), Path::new("/r/main"));
+        assert_eq!(rel("/r/main"), ".");
+        assert_eq!(rel("/r/main/.claude/worktrees/w"), ".claude/worktrees/w");
+        assert_eq!(rel("/r/feat"), "../feat");
+        assert_eq!(rel("/t/w"), "../../t/w");
+    }
+
+    #[test]
+    fn a_click_on_a_worktree_row_shows_it_and_a_click_below_the_rows_closes_the_list() {
+        let mut app = diff_app();
+        let main = repo(&[], &[]);
+        let mut wt = repo(&[], &[]);
+        wt.root = PathBuf::from("/r/.claude/worktrees/w");
+        wt.branch = "w".into();
+        let here = Location { root: Some("/r".into()), checkout: Some("/r".into()), tab: None, workspace: None };
+        app.apply(Snapshot { repos: vec![main, wt.clone()], here, gone: Vec::new(), error: None });
+        app.on_key(key('w'));
+        // The list's title takes the header row; its rows follow.
+        let first_row = ui::TAB_BAR_ROWS + 1;
+        app.on_mouse(click(5, first_row + 1), WIDTH);
+        assert!(app.checkouts.is_none());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(wt.root.clone()));
+        app.on_key(key('w'));
+        app.on_mouse(click(5, first_row + 4), WIDTH);
+        assert!(app.checkouts.is_none());
+        assert_eq!(app.repo().map(|r| r.root.clone()), Some(wt.root.clone()));
+    }
+
+    /// The main checkout `/r` and worktrees of it, one per branch, in that order.
+    fn checkouts_of(branches: &[&str]) -> Vec<Repo> {
+        let mut main = repo(&[], &[]);
+        main.branch = "main".into();
+        let mut out = vec![main];
+        for b in branches {
+            let mut wt = repo(&[], &[]);
+            wt.root = PathBuf::from(format!("/r/.claude/worktrees/{b}"));
+            wt.branch = (*b).into();
+            out.push(wt);
+        }
+        out
+    }
+
+    fn here_main(tab: Option<&str>) -> Location {
+        Location { root: Some("/r".into()), checkout: Some("/r".into()), tab: tab.map(Into::into), workspace: None }
+    }
+
+    fn snap_of(repos: Vec<Repo>, here: Location) -> Snapshot {
+        Snapshot { repos, here, gone: Vec::new(), error: None }
+    }
+
+    fn selected_checkout(app: &App) -> Option<String> {
+        let sel = app.checkouts.as_ref()?.sel;
+        app.checkout_hits().into_iter().nth(sel).map(|h| h.row.label)
+    }
+
+    #[test]
+    fn the_worktree_list_keeps_the_selected_checkout_when_a_refresh_reorders_it() {
+        let mut app = diff_app();
+        app.apply(snap_of(checkouts_of(&["a", "b"]), here_main(None)));
+        app.on_key(key('w'));
+        app.on_key(code(KeyCode::Down));
+        assert_eq!(selected_checkout(&app).as_deref(), Some("a"));
+        // An agent starts in b: the worker now lists b first.
+        let mut repos = checkouts_of(&["a", "b"]);
+        repos.swap(1, 2);
+        app.apply(snap_of(repos, here_main(None)));
+        assert_eq!(selected_checkout(&app).as_deref(), Some("a"));
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.repo().map(|r| r.branch.clone()).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn the_worktree_list_cursor_stays_on_a_row_when_the_list_gets_shorter() {
+        let mut app = diff_app();
+        app.apply(snap_of(checkouts_of(&["a", "b"]), here_main(None)));
+        app.on_key(key('w'));
+        app.on_key(code(KeyCode::Down));
+        app.on_key(code(KeyCode::Down));
+        assert_eq!(selected_checkout(&app).as_deref(), Some("b"));
+        app.apply(snap_of(checkouts_of(&["a"]), here_main(None)));
+        let sel = app.checkouts.as_ref().map(|c| c.sel);
+        assert_eq!(sel, Some(1), "the cursor is clamped to the last row");
+        assert_eq!(app.checkouts_offset(), 0);
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.repo().map(|r| r.branch.clone()).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn the_tab_agent_is_not_followed_while_the_worktree_list_is_open() {
+        let mut app = diff_app();
+        app.apply(snap_of(checkouts_of(&["a"]), here_main(Some("w1:t1"))));
+        app.on_key(key('w'));
+        // The agent of this tab starts in a: the list stays on the checkout it opened on.
+        let mut repos = checkouts_of(&["a"]);
+        let mut a = agent("w1:p1");
+        a.tab = "w1:t1".into();
+        // Its process runs in the main checkout moater opened on, so it is followed.
+        a.dir = "/r".into();
+        repos[1].agents = vec![a];
+        app.apply(snap_of(repos.clone(), here_main(Some("w1:t1"))));
+        assert_eq!(app.repo().map(|r| r.branch.clone()).as_deref(), Some("main"));
+        assert_eq!(selected_checkout(&app).as_deref(), Some("main"));
+        app.on_key(code(KeyCode::Esc));
+        app.apply(snap_of(repos, here_main(Some("w1:t1"))));
+        assert_eq!(app.repo().map(|r| r.branch.clone()).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn esc_on_the_worktree_filter_puts_the_cursor_on_the_shown_checkout() {
+        let mut app = diff_app();
+        app.apply(snap_of(checkouts_of(&["a", "b"]), here_main(None)));
+        app.on_key(key('w'));
+        app.on_key(code(KeyCode::Down));
+        app.on_key(code(KeyCode::Down));
+        app.on_key(code(KeyCode::Enter));
+        app.on_key(key('w'));
+        for c in "a".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(code(KeyCode::Esc));
+        assert_eq!(app.checkouts.as_ref().map(|c| c.query.as_str()), Some(""));
+        assert_eq!(selected_checkout(&app).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_picked_worktree_that_is_removed_gives_a_note_and_follows_again() {
+        let mut app = diff_app();
+        app.apply(snap_of(checkouts_of(&["a", "b"]), here_main(None)));
+        app.on_key(key('w'));
+        app.on_key(code(KeyCode::Down));
+        app.on_key(code(KeyCode::Enter));
+        assert!(!app.follow_agent);
+        app.apply(snap_of(checkouts_of(&["b"]), here_main(None)));
+        assert!(app.follow_agent);
+        let shown = app.repo().map(|r| r.branch.clone()).unwrap();
+        assert_eq!(app.message, Some((format!("a is gone; showing {shown}"), false)));
+    }
+
+    fn wheel(down: bool) -> MouseEvent {
+        MouseEvent {
+            kind: if down { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp },
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_help_scrolls_and_stops_at_its_last_line() {
+        // A short pane: the help has more lines than rows.
+        const SHORT_ROWS: usize = 5;
+        for mut app in [diff_app(), repos_app()] {
+            app.diff_rows = SHORT_ROWS;
+            app.on_key(key('?'));
+            let max = ui::help_max_scroll(&app);
+            assert!(max > 0, "the help fits: nothing to scroll");
+            app.on_key(key('j'));
+            app.on_key(code(KeyCode::Down));
+            assert_eq!(app.help_scroll, 2);
+            app.on_key(key('k'));
+            assert_eq!(app.help_scroll, 1);
+            app.on_key(code(KeyCode::PageDown));
+            assert_eq!(app.help_scroll, (1 + ui::help_rows(&app)).min(max));
+            for _ in 0..max {
+                app.on_key(code(KeyCode::PageDown));
+            }
+            assert_eq!(app.help_scroll, max, "clamped at the last line");
+            app.on_key(code(KeyCode::PageUp));
+            assert_eq!(app.help_scroll, max.saturating_sub(ui::help_rows(&app)));
+            app.on_mouse(wheel(true), WIDTH);
+            assert!(app.help);
+            assert_eq!(app.help_scroll, (max.saturating_sub(ui::help_rows(&app)) + WHEEL_ROWS).min(max));
+            for _ in 0..max {
+                app.on_mouse(wheel(false), WIDTH);
+            }
+            assert_eq!(app.help_scroll, 0);
+            assert!(app.help);
+            // Any other key closes it; it opens again at the top.
+            app.on_key(key('x'));
+            assert!(!app.help);
+            app.on_key(code(KeyCode::Down));
+            app.on_key(key('?'));
+            assert_eq!(app.help_scroll, 0);
+        }
     }
 
     #[test]

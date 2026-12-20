@@ -53,6 +53,21 @@ thread_local! {
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The git processes this thread started: tests count the work of a refresh; 0 outside them.
+fn runs_here() -> usize {
+    #[cfg(test)]
+    return RUNS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    0
+}
+
+/// Count `n` git processes another thread started for this one, as if they ran here.
+fn add_runs(n: usize) {
+    #[cfg(test)]
+    RUNS.with(|r| r.set(r.get() + n));
+    let _ = n;
+}
+
 /// Run git in `dir`. Exit code 0 and the codes in `extra_ok` count as success.
 fn git(dir: &Path, args: &[&str], extra_ok: &[i32]) -> Result<Vec<u8>, String> {
     #[cfg(test)]
@@ -92,10 +107,13 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     git_line(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
+/// What `branch()` and `worktrees()` put before the short commit id of a detached HEAD.
+pub const DETACHED: &str = "detached@";
+
 pub fn branch(root: &Path) -> String {
     git_line(root, &["symbolic-ref", "--short", "-q", "HEAD"])
         .or_else(|| {
-            git_line(root, &["rev-parse", "--short", "HEAD"]).map(|s| format!("detached@{s}"))
+            git_line(root, &["rev-parse", "--short", "HEAD"]).map(|s| format!("{DETACHED}{s}"))
         })
         .unwrap_or_else(|| "(no commits)".into())
 }
@@ -179,28 +197,36 @@ pub struct Worktree {
     pub path: PathBuf,
     /// The branch name, or `detached@<short sha>` like `branch()`.
     pub branch: String,
+    /// Its folder no longer exists (git calls it prunable): it can be listed, not shown.
+    pub gone: bool,
 }
 
-/// Every checkout of the repo at `root` that still exists on disk, the main one first.
+/// Every checkout of the repo at `root`, the main one first. One whose folder no longer
+/// exists is marked `gone`; git calls it prunable only once its admin files say so, so the
+/// folder is checked too.
 pub fn worktrees(root: &Path) -> Vec<Worktree> {
     let Ok(raw) = git(root, &["worktree", "list", "--porcelain", "-z"], &[]) else {
         return Vec::new();
     };
-    parse_worktrees(&raw).into_iter().filter(|w| w.path.is_dir()).collect()
+    let mut list = parse_worktrees(&raw);
+    for w in &mut list {
+        w.gone |= !w.path.is_dir();
+    }
+    list
 }
 
 /// Length of a short commit id, as `git rev-parse --short` gives it by default.
 const SHORT_SHA: usize = 10;
 
 /// Parse `git worktree list --porcelain -z`, the main checkout first. Prunable entries
-/// (their folder is gone) and bare repos are left out.
+/// (their folder is gone) are marked `gone`; bare repos are left out.
 pub fn parse_worktrees(raw: &[u8]) -> Vec<Worktree> {
     let text = String::from_utf8_lossy(raw);
     let mut out = Vec::new();
     // Records are fields separated by NUL, records by an empty field.
     for record in text.split("\0\0") {
         let (mut path, mut branch, mut head) = (None, None, String::new());
-        let mut skip = false;
+        let (mut skip, mut gone) = (false, false);
         for field in record.split('\0') {
             if let Some(p) = field.strip_prefix("worktree ") {
                 path = Some(PathBuf::from(p));
@@ -209,11 +235,12 @@ pub fn parse_worktrees(raw: &[u8]) -> Vec<Worktree> {
             } else if let Some(h) = field.strip_prefix("HEAD ") {
                 head = h.chars().take(SHORT_SHA).collect();
             }
-            skip |= field.starts_with("prunable") || field == "bare";
+            gone |= field.starts_with("prunable");
+            skip |= field == "bare";
         }
         if let Some(path) = path.filter(|_| !skip) {
-            let branch = branch.unwrap_or_else(|| format!("detached@{head}"));
-            out.push(Worktree { path, branch });
+            let branch = branch.unwrap_or_else(|| format!("{DETACHED}{head}"));
+            out.push(Worktree { path, branch, gone });
         }
     }
     out
@@ -263,29 +290,29 @@ fn diff_base(root: &Path) -> &'static str {
 /// (staged, unstaged and untracked) against HEAD. With a base the list holds the files the
 /// commits since `base` changed plus the uncommitted and untracked ones.
 pub fn changes(root: &Path, base: Option<&str>) -> Result<Vec<FileChange>, String> {
-    let status = git(
-        root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        &[],
-    )?;
-    let mut files = parse_status(&status);
-    if let Some(base) = base {
-        let tracked = git(root, &["diff", base, "--name-status", "-z", "-M", "--no-ext-diff"], &[])?;
+    // `git status` takes the longest in a large repo and the diffs do not need it: it runs
+    // beside them, so the panel's first diff comes sooner.
+    let (status, tracked, numstat) = std::thread::scope(|s| {
+        let status = s.spawn(|| {
+            let out = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], &[]);
+            (out, runs_here())
+        });
+        let tracked = base.map(|base| git(root, &["diff", base, "--name-status", "-z", "-M", "--no-ext-diff"], &[]));
+        let numstat = git(
+            root,
+            &["diff", base.unwrap_or_else(|| diff_base(root)), "--numstat", "-z", "-M", "--no-ext-diff"],
+            &[],
+        );
+        let (status, runs) = status.join().unwrap_or_else(|_| (Err("git status: its thread failed".into()), 0));
+        add_runs(runs);
+        (status, tracked, numstat)
+    });
+    let mut files = parse_status(&status?);
+    if let Some(tracked) = tracked {
         files.retain(FileChange::is_untracked);
-        files.extend(parse_name_status(&tracked));
+        files.extend(parse_name_status(&tracked?));
     }
-    let numstat = git(
-        root,
-        &[
-            "diff",
-            base.unwrap_or_else(|| diff_base(root)),
-            "--numstat",
-            "-z",
-            "-M",
-            "--no-ext-diff",
-        ],
-        &[],
-    )?;
+    let numstat = numstat?;
     let counts = parse_numstat(&numstat);
     for f in &mut files {
         let (added, removed) = if f.is_untracked() {
@@ -471,10 +498,25 @@ pub(crate) mod tests {
         let got: Vec<_> = files.iter().map(|f| (f.letter(), f.path.as_str(), f.orig_path.as_deref())).collect();
         assert_eq!(got, [('M', "src/a.rs", None), ('R', "new.rs", Some("old.rs")), ('D', "gone.txt", None)]);
         let raw = b"worktree /r\0HEAD abc\0branch refs/heads/main\0\0worktree /r/.claude/worktrees/w\0HEAD def\0branch refs/heads/w\0\0worktree /gone\0HEAD 123\0detached\0prunable gitdir file points to non-existent location\0\0";
-        let wt = |p: &str, b: &str| Worktree { path: PathBuf::from(p), branch: b.into() };
-        assert_eq!(parse_worktrees(raw), [wt("/r", "main"), wt("/r/.claude/worktrees/w", "w")]);
+        let wt = |p: &str, b: &str| Worktree { path: PathBuf::from(p), branch: b.into(), gone: false };
+        let gone = Worktree { path: PathBuf::from("/gone"), branch: "detached@123".into(), gone: true };
+        assert_eq!(parse_worktrees(raw), [wt("/r", "main"), wt("/r/.claude/worktrees/w", "w"), gone]);
         let detached = b"worktree /d\0HEAD 0123456789abcdef\0detached\0\0";
         assert_eq!(parse_worktrees(detached), [wt("/d", "detached@0123456789")]);
+        let bare = b"worktree /b.git\0bare\0\0";
+        assert_eq!(parse_worktrees(bare), []);
+    }
+
+    #[test]
+    fn a_worktree_whose_folder_was_deleted_is_listed_as_gone() {
+        let repo = temp_repo("worktree-folder-gone");
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let old = repo.join(".claude/worktrees/old");
+        sh(&repo, &["worktree", "add", "-q", "-b", "old", old.to_str().unwrap()]);
+        fs::remove_dir_all(&old).unwrap();
+        let listed: Vec<_> = worktrees(&repo).into_iter().map(|w| (w.branch, w.gone)).collect();
+        assert_eq!(listed, [("main".to_string(), false), ("old".to_string(), true)]);
+        fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]

@@ -29,7 +29,7 @@ Claude account usage is macOS only).
 1. Install the plugin. herdr shows the source and the build command, then builds it with
    `cargo build --release --locked`:
 
-       herdr plugin install dabasmoti/moater --ref v0.2.1
+       herdr plugin install dabasmoti/moater --ref v0.2.2
 
 2. Add the key bindings to `~/.config/herdr/config.toml`. A backup goes to
    `config.toml.bak`; keys you already use for something else are skipped and reported.
@@ -45,7 +45,8 @@ block from your config.
 
 `ctrl+b d` opens the panel on the right half of the tab, and closes it. `ctrl+b t` opens
 it (or uses the open one) with the tree and its search focused. A tab never gets a second
-panel. Click the panel to use keys in it; `?` shows all keys.
+panel. Click the panel to use keys in it; `?` shows all keys (`j` / `k`, `PgUp` / `PgDn`
+or the wheel scroll the list in a short pane).
 
 The top row is the tab bar: the **Diff** tab, then one tab per open file. At its right
 end, `≡ tree` shows or hides the file tree, and `⤢` maximizes the panel over the tab (herdr
@@ -55,6 +56,8 @@ zoom) or puts it back.
 
 - `[` / `]` or a click: the previous / next tab. `x` or a click on its `×` closes a file
   tab. The Diff tab never closes.
+- Tabs that do not fit are counted at the ends of the bar (`‹ 3`, `2 ›`); a click on a
+  count shows the nearest hidden tab.
 - A file opened from the tree while you move the cursor is a preview: its tab has no `×`
   and the next preview replaces it. `Enter` or a click on the tab keeps it open.
 - `z` or `⤢`: maximize the panel, or back to the split.
@@ -67,6 +70,12 @@ zoom) or puts it back.
 - The repo is the one of the focused pane. When the agent in the tab runs in that checkout
   and moves into a git worktree, the panel follows it there. A shell focused in another
   worktree keeps that worktree. `a` goes to the agent's repo and follows it from then on.
+- `w` lists the main checkout and every worktree of the repo, with the shown one marked `●`.
+  Type to filter it by branch and path (fuzzy, like the file search); `↑` / `↓` or
+  `ctrl+n` / `ctrl+p` move, `Enter` or a click shows it and stops following the agent until
+  `a`. `Esc` clears the text and puts the cursor back on the shown checkout, then closes.
+  A worktree whose folder is gone is dim and cannot be picked. When the worktree you
+  picked is removed, the footer says so and the panel follows the agent again.
 - The diff takes the full width. The header row shows the repo, the branch, the base, the
   file (`▾ 2/5 path`) with its +/- counts, and the hunk.
 - `Tab`, or a click on the header, opens the changed files over the diff: every

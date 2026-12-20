@@ -1,6 +1,7 @@
 //! The Explorer: a lazily read directory tree of one root, and a fuzzy file-name search
 //! over the repo's files.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,18 +94,38 @@ impl Tree {
         self.rows.iter().filter(|n| n.open).map(|n| n.rel.clone()).collect()
     }
 
-    /// Open the folders in `dirs` (parents first) that still exist.
+    /// Open the folders in `dirs` (parents first) that still exist. One `git check-ignore`
+    /// marks the rows of all of them: a saved session opens many folders at once, and in a
+    /// large repo each git start costs tens of milliseconds before the first frame.
     pub fn open_dirs_again(&mut self, dirs: &[PathBuf]) {
+        let mut added: Vec<PathBuf> = Vec::new();
         for rel in dirs {
             if let Some(i) = self.rows.iter().position(|n| &n.rel == rel && n.dir && !n.open) {
-                self.toggle(i);
+                let children = read_entries(&self.root, rel, self.rows[i].depth + 1);
+                added.extend(children.iter().map(|n| n.rel.clone()));
+                self.rows.splice(i + 1..i + 1, children);
+                self.rows[i].open = true;
             }
+        }
+        let ignored: HashSet<PathBuf> = git_ignored(&self.root, added.iter().map(PathBuf::as_path)).into_iter().collect();
+        for n in &mut self.rows {
+            n.ignored |= ignored.contains(&n.rel);
         }
     }
 }
 
 /// The entries of `root/rel`: directories first, then by name, case ignored.
 fn read_children(root: &Path, rel: &Path, depth: usize) -> Vec<Node> {
+    let mut nodes = read_entries(root, rel, depth);
+    let ignored = git_ignored(root, nodes.iter().map(|n| n.rel.as_path()));
+    for n in &mut nodes {
+        n.ignored |= ignored.contains(&n.rel);
+    }
+    nodes
+}
+
+/// `read_children` without asking git which entries it ignores.
+fn read_entries(root: &Path, rel: &Path, depth: usize) -> Vec<Node> {
     let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
         return Vec::new();
     };
@@ -129,11 +150,13 @@ fn read_children(root: &Path, rel: &Path, depth: usize) -> Vec<Node> {
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    let ignored = git_ignored(root, nodes.iter().map(|n| n.rel.as_path()));
-    for n in &mut nodes {
-        n.ignored |= ignored.contains(&n.rel);
-    }
     nodes
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `git check-ignore` processes this thread started: tests count them.
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The paths in `paths` that git ignores in the repo at `root`; none outside a repo.
@@ -150,11 +173,17 @@ fn git_ignored<'a>(root: &Path, paths: impl Iterator<Item = &'a Path>) -> Vec<Pa
     if input.is_empty() {
         return Vec::new();
     }
+    #[cfg(test)]
+    CHECKS.with(|c| c.set(c.get() + 1));
     let Ok(mut child) = Command::new("git")
         .args([
             "-C",
             &root.to_string_lossy(),
             "check-ignore",
+            // With the index, git checks each path against every index entry: in a repo of
+            // tens of thousands of files a folder of a few thousand takes most of a second.
+            // Tracked files are taken out below instead.
+            "--no-index",
             "--stdin",
             "-z",
         ])
@@ -180,8 +209,42 @@ fn git_ignored<'a>(root: &Path, paths: impl Iterator<Item = &'a Path>) -> Vec<Pa
     let Ok(out) = out else {
         return Vec::new();
     };
-    out.stdout
-        .split(|b| *b == 0)
+    let mut matched: Vec<PathBuf> = nul_paths(&out.stdout);
+    if matched.is_empty() {
+        return matched;
+    }
+    // `--no-index` also gives tracked files a pattern matches, which git does not ignore.
+    let tracked: HashSet<PathBuf> = tracked_in(root, &matched).into_iter().collect();
+    matched.retain(|p| !tracked.contains(p));
+    matched
+}
+
+/// The tracked files in the folders that hold `paths`, relative to `root`. A path at the
+/// top of the repo lists every tracked file, which one index read gives at once.
+fn tracked_in(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut parents: Vec<&Path> = paths.iter().map(|p| p.parent().unwrap_or(Path::new(""))).collect();
+    parents.sort();
+    parents.dedup();
+    let whole_repo = parents.iter().any(|p| p.as_os_str().is_empty());
+    // Folder names are taken as they are, not as patterns.
+    let specs: Vec<String> = if whole_repo {
+        Vec::new()
+    } else {
+        parents.iter().map(|p| format!(":(literal){}", p.display())).collect()
+    };
+    let out = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "ls-files", "-z", "--"])
+        .args(&specs)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    out.map(|o| nul_paths(&o.stdout)).unwrap_or_default()
+}
+
+/// The paths in git's `-z` output.
+fn nul_paths(raw: &[u8]) -> Vec<PathBuf> {
+    raw.split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .map(|p| PathBuf::from(String::from_utf8_lossy(p).into_owned()))
         .collect()
@@ -228,8 +291,9 @@ const IN_NAME: i64 = 40;
 /// A term matches inside the file name only as scattered letters.
 const IN_NAME_SCATTERED: i64 = 10;
 
-/// Score of `term` as a subsequence of `p`, greedy from the first char at `start`.
-fn greedy(term: &[char], p: &[char], start: usize) -> Option<i64> {
+/// Score of `term` as a subsequence of `p`, greedy from the first char at `start`;
+/// `on_match` gets the index of each char of `p` that matches.
+fn greedy(term: &[char], p: &[char], start: usize, mut on_match: impl FnMut(usize)) -> Option<i64> {
     let mut total = 0;
     let mut prev: Option<usize> = None;
     let mut ti = 0;
@@ -247,6 +311,7 @@ fn greedy(term: &[char], p: &[char], start: usize) -> Option<i64> {
         if i == 0 || matches!(p[i - 1], '/' | '_' | '-' | '.' | ' ') {
             total += WORD_START;
         }
+        on_match(i);
         prev = Some(i);
         ti += 1;
     }
@@ -258,8 +323,31 @@ fn greedy(term: &[char], p: &[char], start: usize) -> Option<i64> {
 fn term_score(term: &[char], p: &[char]) -> Option<i64> {
     (0..p.len())
         .filter(|&i| p[i] == term[0])
-        .filter_map(|i| greedy(term, p, i))
+        .filter_map(|i| greedy(term, p, i, |_| {}))
         .max()
+}
+
+/// The char indexes of `text` that the terms of `query` match, case ignored, sorted: for
+/// each term the letters of its best-scoring place, to mark what a fuzzy filter matched.
+pub fn positions(query: &str, text: &str) -> Vec<usize> {
+    // Char by char, so an index here is an index into `text`'s chars.
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let p: Vec<char> = text.chars().map(fold).collect();
+    let mut out = Vec::new();
+    for term in query.split_whitespace() {
+        let t: Vec<char> = term.chars().map(fold).collect();
+        // The first place wins a tie, as it reads first.
+        let best = (0..p.len())
+            .filter(|&i| p[i] == t[0])
+            .filter_map(|i| greedy(&t, &p, i, |_| {}).map(|s| (s, std::cmp::Reverse(i))))
+            .max();
+        if let Some((_, std::cmp::Reverse(start))) = best {
+            greedy(&t, &p, start, |i| out.push(i));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// How well `query` matches `path`, case ignored; `None` when it does not. Each
@@ -353,6 +441,49 @@ mod tests {
     }
 
     #[test]
+    fn reopening_saved_folders_checks_ignores_once_and_marks_the_ignored_files() {
+        let dir = std::env::temp_dir().join(format!("moater-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["a/b/c/keep.rs", "a/b/c/skip.log", "a/b/x.log", "d/y.rs"] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
+        let mut t = Tree::load(dir.clone());
+        CHECKS.with(|c| c.set(0));
+        // A saved session opens many folders at once: each must not start its own git.
+        t.open_dirs_again(&["a", "a/b", "a/b/c", "d"].map(PathBuf::from));
+        assert_eq!(CHECKS.with(std::cell::Cell::get), 1);
+        let ignored: Vec<&str> = t.rows.iter().filter(|n| n.ignored).map(|n| n.name.as_str()).collect();
+        assert_eq!(ignored, [".git", "skip.log", "x.log"]);
+        assert_eq!(t.open_dirs(), ["a", "a/b", "a/b/c", "d"].map(PathBuf::from));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tracked_file_that_a_pattern_matches_is_not_ignored() {
+        let dir = std::env::temp_dir().join(format!("moater-tracked-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in ["keep.log", "skip.log", "sub/kept.log", "sub/other.log", "sub/[x].log"] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let git = |args: &[&str]| Command::new("git").args(args).current_dir(&dir).status().unwrap();
+        git(&["init", "-q"]);
+        // Added before the pattern, or with -f: tracked, so git does not ignore them.
+        git(&["add", "keep.log", "sub/kept.log", "sub/[[]x].log"]);
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        let mut t = Tree::load(dir.clone());
+        t.open_dirs_again(&[PathBuf::from("sub")]);
+        let ignored: Vec<&str> = t.rows.iter().filter(|n| n.ignored).map(|n| n.name.as_str()).collect();
+        assert_eq!(ignored, [".git", "other.log", "skip.log"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_folder_of_many_ignored_files_opens_without_hanging() {
         // More ignored paths than a pipe holds (64 KiB): git must be read while it is fed.
         const FILES: usize = 4000;
@@ -377,6 +508,15 @@ mod tests {
         let ignored = rx.recv_timeout(std::time::Duration::from_secs(30));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ignored, Ok(FILES), "opening the folder hung or missed ignored files");
+    }
+
+    #[test]
+    fn positions_mark_the_best_place_of_each_term() {
+        // "fit" scores best as the run in `fit.py`, not as scattered letters before it.
+        assert_eq!(positions("fit", "Fixtures/fit.py"), [9, 10, 11]);
+        assert_eq!(positions("FE wt", "feat wt"), [0, 1, 5, 6]);
+        assert!(positions("zz", "feat").is_empty());
+        assert!(positions("", "feat").is_empty());
     }
 
     #[test]

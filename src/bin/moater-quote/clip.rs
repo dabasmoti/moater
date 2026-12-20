@@ -435,6 +435,19 @@ mod tests {
         assert!(shown.iter().any(|r| r.contains("more line")));
     }
 
+    /// The screen is read from the target pane, which is taller and wider than the overlay
+    /// (herdr frames the overlay): the box still ends on the overlay's last row, whatever the
+    /// screen's own size.
+    #[test]
+    fn a_screen_taller_than_the_overlay_keeps_the_box_whole() {
+        const PANE: (usize, usize) = (190, 48);
+        const FRAME: usize = 2;
+        let screen: Vec<String> = (0..PANE.1).map(|i| format!("{i:>3} {}", "x".repeat(PANE.0 - 4))).collect();
+        let app = ClipBox::new("w:p1".into(), screen, "DAgger");
+        assert_whole(&app, PANE.0 - FRAME, PANE.1 - FRAME);
+        assert_whole(&app, PANE.0, PANE.1);
+    }
+
     #[test]
     fn a_failed_send_keeps_the_box_and_its_comment_with_the_error() {
         let mut app = ClipBox::new("w:p1".into(), Vec::new(), "copied");

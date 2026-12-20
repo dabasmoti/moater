@@ -103,6 +103,24 @@ pub fn save(dir: &Path, root: &Path, text: &str) {
         .and_then(|()| std::fs::rename(&tmp, &file));
 }
 
+/// The state saved last, so the pane writes its state file only on a change. It is keyed
+/// on the root as well as the text: after a switch to another checkout whose state text is
+/// the same as the last one saved, that checkout's own file must still be written, or the
+/// older tabs in it come back on the next load.
+#[derive(Debug, Default)]
+pub struct LastSaved(Option<(PathBuf, String)>);
+
+impl LastSaved {
+    /// True when `text` for `root` is not the state saved last; it is then taken as saved.
+    pub fn needs_save(&mut self, root: &Path, text: &str) -> bool {
+        if self.0.as_ref().is_some_and(|(r, t)| r == root && t == text) {
+            return false;
+        }
+        self.0 = Some((root.to_path_buf(), text.to_string()));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +137,19 @@ mod tests {
             sel: Some(PathBuf::from("src/ui/x.rs")),
             top: 12,
         }
+    }
+
+    #[test]
+    fn a_new_checkout_is_saved_even_when_its_state_text_is_the_last_one_saved() {
+        let mut last = LastSaved::default();
+        let text = to_json(&sample());
+        assert!(last.needs_save(Path::new("/r"), &text));
+        assert!(!last.needs_save(Path::new("/r"), &text), "nothing changed");
+        // Another checkout with the same state: its own file must be written, or the tabs
+        // closed there come back from its older file.
+        assert!(last.needs_save(Path::new("/r/.claude/worktrees/w"), &text));
+        assert!(!last.needs_save(Path::new("/r/.claude/worktrees/w"), &text));
+        assert!(last.needs_save(Path::new("/r/.claude/worktrees/w"), "{}"));
     }
 
     #[test]
